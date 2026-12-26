@@ -1,14 +1,13 @@
 # Quarto Build Action
 
-A composite GitHub Action for building Quarto projects with Python, Julia, and PDF generation support.
+A composite GitHub Action for building Quarto projects with Python (`uv`), optional Julia, TinyTeX, pre-upload leak checks, and PDF generation support.
 
 ## Features
 
-- **Multi-language support**: Python (uv), Julia
-- **Smart caching**: Jupyter cache, Julia cache, and PDF cache with branch isolation
-- **PDF generation**: Optional slide PDF generation using Playwright
-- **Artifact management**: Automatic upload of rendered site and notebooks
-- **Flexible configuration**: Customizable via inputs with sensible defaults
+- **Node 24 runtime**: Uses `setup-uv@v10`, `actions/cache@v6`, `upload-pages-artifact@v5`, `upload-artifact@v7`, `setup-julia@v3`, and `julia-actions/cache@v3`
+- **Fast, resilient setup**: Installs TinyTeX via GitHub release redirect (avoids API `403` rate limits) and reuses preinstalled runner Chromium
+- **Pre-upload leak protection**: Sanitizes `output-dir` and `.notebooks`, strips `*_solutions.ipynb` by default, checks source files and PDF/quiz markers via `check_pdf_leaks.py`, and runs an optional caller `leak-check` hook *before* uploading any artifact
+- **PR-aware artifacts**: Skips `github-pages` and `notebooks` artifact uploads on `pull_request` events by default while still running all builds and leak checks
 
 ## Usage
 
@@ -16,105 +15,57 @@ A composite GitHub Action for building Quarto projects with Python, Julia, and P
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-          
-      - uses: HighDimensionalEconLab/actions/quarto-build@v1
+
+      - uses: HighDimensionalEconLab/actions/quarto-build@v1.5.0
         with:
-          apt-packages: 'ffmpeg graphviz'
+          apt-packages: 'ffmpeg graphviz librsvg2-bin poppler-utils'
           quarto-profile: 'lectures'
-          build-slide-pdfs: 'true'
+          build-slide-pdfs: 'false'
+          notebooks-artifact: 'false'
+          leak-check: |
+            bash _extensions/assessment/check_deploy_leaks.sh \
+              --private 'exam*' --private 'midterm*' --private 'final*' \
+              .lectures_output
+
+      - if: github.event_name == 'pull_request'
+        uses: HighDimensionalEconLab/actions/netlify-preview@v1.5.0
+        with:
+          netlify-auth-token: ${{ secrets.NETLIFY_AUTH_TOKEN }}
+          netlify-site-id: ${{ secrets.NETLIFY_SITE_ID }}
 ```
 
 ## Inputs
 
-| Input | Description | Required | Default |
-|-------|-------------|----------|---------|
-| `apt-packages` | Space-separated list of apt packages to install | No | `ffmpeg graphviz` |
-| `pdf-cache-dir` | Directory for PDF cache | No | `.pdf_cache` |
-| `quarto-args` | Additional arguments to pass to quarto render | No | `''` |
-| `quarto-profile` | Quarto profile(s) to use (comma-separated) | No | `lectures` |
-| `output-dir` | Output directory for rendered Quarto project | No | `.lectures_output` |
-| `artifact-name` | Name for the notebooks artifact | No | `notebooks` |
-| `notebooks-source-dir` | Directory with additional notebook files to copy | No | `notebooks_repo` |
-| `notebooks-artifact` | Whether to upload the notebooks artifact | No | `true` |
-| `include-uv-lock` | Include pyproject.toml and uv.lock in notebooks artifact | No | `true` |
-| `include-pip-requirements` | Include pip requirements.txt in notebooks artifact | No | `true` |
-| `include-julia-project` | Include Julia Project.toml and Manifest.toml in notebooks artifact | No | `true` |
-| `build-slide-pdfs` | Whether to build slide PDFs using Playwright | No | `true` |
-
-## Requirements
-
-Your repository should include:
-
-- **`.quarto-version`**: Quarto version (empty string or omit for latest)
-- **`.julia-version`**: Julia version (optional, only if using Julia)
-- **`pyproject.toml`**: Python dependencies for uv
-- **Environment variables**: Any secrets like `OPENAI_API_KEY` should be set in the calling workflow
-
-## Outputs
-
-The action generates and uploads:
-
-1. **Pages artifact**: Rendered Quarto site (always uploaded)
-2. **Notebooks artifact**: Extracted notebooks with dependencies (optional)
-
-## Example Workflow
-
-```yaml
-name: Build and Deploy Quarto Project
-
-on:
-  push:
-    branches: [main]
-
-env:
-  OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-
-jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          
-      - name: Build Quarto Project
-        uses: HighDimensionalEconLab/actions/quarto-build@v1
-        with:
-          apt-packages: 'ffmpeg graphviz'
-          quarto-profile: 'lectures'
-          output-dir: '.lectures_output'
-          build-slide-pdfs: 'true'
-
-  deploy:
-    needs: build
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
-```
-
-## Caching
-
-The action implements intelligent caching:
-
-- **Jupyter cache** (`**/.jupyter_cache/**`): Python notebook execution results
-- **Julia cache** (`**/.cache/**`): Julia notebook execution results
-- **PDF cache**: Generated slide PDFs (only regenerates when source changes)
-
-All caches use branch-isolated keys with SHA-based versioning for incremental updates.
+| Input | Description | Default |
+|-------|-------------|---------|
+| `apt-packages` | Space-separated list of apt packages to install | `ffmpeg graphviz librsvg2-bin poppler-utils` |
+| `latex-packages` | Space-separated LaTeX packages to install via `tlmgr` | `pgfplots standalone environ trimspaces dvisvgm tikz-qtree luatex85 pdftexcmds` |
+| `pdf-cache-dir` | Directory for PDF cache | `.pdf_cache` |
+| `quarto-args` | Additional arguments to pass to `quarto render` | `''` |
+| `quarto-profile` | Quarto profile(s) to use (comma-separated) | `lectures` |
+| `output-dir` | Output directory for rendered Quarto project | `.lectures_output` |
+| `pages-artifact` | Upload GitHub Pages artifact (`true`, `false`, or `auto` = skip on PRs) | `auto` |
+| `notebooks-artifact` | Prepare `.notebooks` directory (and upload when enabled) | `true` |
+| `upload-notebooks-on-pr` | Upload `notebooks` artifact on `pull_request` events | `false` |
+| `exclude-solution-notebooks` | Exclude/remove `*_solutions.ipynb` from `.notebooks` before checks and upload | `true` |
+| `artifact-name` | Name for the notebooks artifact | `notebooks` |
+| `notebooks-source-dir` | Directory with additional notebook repository files to copy | `notebooks_repo` |
+| `include-uv-lock` | Include `pyproject.toml` and `uv.lock` in notebooks artifact | `true` |
+| `include-pip-requirements` | Include `pip freeze` `requirements.txt` in notebooks artifact | `true` |
+| `include-julia-project` | Include Julia `Project.toml` and `Manifest.toml` in notebooks artifact | `true` |
+| `build-slide-pdfs` | Whether to build RevealJS slide PDFs using Playwright | `true` |
+| `check-pdf-leaks` | Run `scripts/check_pdf_leaks.py` on `output-dir` before uploads | `true` |
+| `public-solutions` | Allow `*_solutions.*` in `output-dir` during built-in checks | `false` |
+| `marker-exclude-dirs` | Space-separated directory names excluded from marker scans | `''` |
+| `check-quiz-markers` | Fail if `[correct]`, `→ True`, or `→ False` appear in non-excluded PDF/HTML | `false` |
+| `leak-check` | Optional bash command/script run after `.notebooks` prep and before uploads | `''` |
 
 ## License
 

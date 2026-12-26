@@ -1,5 +1,5 @@
 name: 'Build Quarto Project'
-description: 'Sets up Python, Julia, and Quarto environment and renders a Quarto project'
+description: 'Sets up Python, Julia, Quarto, and TinyTeX, renders a Quarto project, runs pre-upload leak checks, and uploads artifacts'
 branding:
   icon: 'book-open'
   color: 'blue'
@@ -8,7 +8,7 @@ inputs:
   apt-packages:
     description: 'Space-separated list of apt packages to install'
     required: false
-    default: 'ffmpeg graphviz librsvg2-bin'
+    default: 'ffmpeg graphviz librsvg2-bin poppler-utils'
   pdf-cache-dir:
     description: 'Directory for PDF cache'
     required: false
@@ -33,8 +33,20 @@ inputs:
     description: 'Directory containing additional notebook repository files to copy'
     required: false
     default: 'notebooks_repo'
+  pages-artifact:
+    description: 'Whether to upload the GitHub Pages artifact (auto skips on pull_request)'
+    required: false
+    default: 'auto'
   notebooks-artifact:
-    description: 'Whether to upload the notebooks artifact'
+    description: 'Whether to prepare the notebooks artifact directory (.notebooks)'
+    required: false
+    default: 'true'
+  upload-notebooks-on-pr:
+    description: 'Whether to upload the notebooks artifact on pull_request events'
+    required: false
+    default: 'false'
+  exclude-solution-notebooks:
+    description: 'Exclude and remove *_solutions.ipynb from .notebooks before leak checks and upload'
     required: false
     default: 'true'
   include-uv-lock:
@@ -56,7 +68,27 @@ inputs:
   latex-packages:
     description: 'Space-separated list of LaTeX packages to install via tlmgr after TinyTeX setup'
     required: false
-    default: 'pgfplots standalone environ trimspaces dvisvgm'
+    default: 'pgfplots standalone environ trimspaces dvisvgm tikz-qtree luatex85 pdftexcmds'
+  check-pdf-leaks:
+    description: 'Run check_pdf_leaks.py on output-dir before uploading artifacts'
+    required: false
+    default: 'true'
+  public-solutions:
+    description: 'Allow *_solutions.* files in output-dir during built-in PDF/quiz leak checks'
+    required: false
+    default: 'false'
+  marker-exclude-dirs:
+    description: 'Space-separated directory names excluded from built-in marker scans (e.g. slides)'
+    required: false
+    default: ''
+  check-quiz-markers:
+    description: 'Fail if quiz answer markers ([correct], → True, → False) appear in non-excluded PDF/HTML'
+    required: false
+    default: 'false'
+  leak-check:
+    description: 'Optional bash command/script executed after .notebooks preparation and before any artifact upload'
+    required: false
+    default: ''
 
 runs:
   using: "composite"
@@ -64,169 +96,339 @@ runs:
     - name: Install linux dependencies
       if: ${{ inputs.apt-packages != '' }}
       shell: bash
+      env:
+        INPUT_APT_PACKAGES: ${{ inputs.apt-packages }}
       run: |
+        read -r -a APT_PKGS <<< "$INPUT_APT_PACKAGES"
         sudo apt-get update -y
-        sudo apt-get install -y ${{ inputs.apt-packages }}
-        
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${APT_PKGS[@]}"
+
     - name: Set up uv
-      uses: astral-sh/setup-uv@v5
+      uses: astral-sh/setup-uv@v10
       with:
         enable-cache: true
-        
+
     - name: Install python and sync packages
       shell: bash
       run: uv sync
-      
+
     - name: Activate venv for all future steps
       shell: bash
       run: |
-        echo "VIRTUAL_ENV=$(pwd)/.venv" >> $GITHUB_ENV
-        echo "$(pwd)/.venv/bin" >> $GITHUB_PATH
-        
+        echo "VIRTUAL_ENV=$(pwd)/.venv" >> "$GITHUB_ENV"
+        echo "$(pwd)/.venv/bin" >> "$GITHUB_PATH"
+
     - name: Install Playwright for PDF generation
       if: ${{ inputs.build-slide-pdfs == 'true' }}
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
       run: |
         unset VIRTUAL_ENV
-        uv run --project ${{ github.action_path }}/scripts playwright install --with-deps chromium
-      
+        uv run --project "${ACTION_PATH}/scripts" playwright install --with-deps chromium
+
     - name: Read Quarto version
       id: quarto-version
       shell: bash
-      run: echo "version=$(cat .quarto-version)" >> $GITHUB_OUTPUT
-      
+      run: |
+        if [ -f .quarto-version ]; then
+          VER="$(tr -d '[:space:]' < .quarto-version)"
+        else
+          VER=""
+        fi
+        if [ -z "$VER" ]; then
+          VER="release"
+        fi
+        echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
     - name: Install Quarto
       uses: quarto-dev/quarto-actions/setup@v2
       with:
         version: ${{ steps.quarto-version.outputs.version }}
-        
+
     - name: Read Julia version
       id: julia-version
       if: ${{ hashFiles('.julia-version') != '' }}
       shell: bash
-      run: echo "version=$(cat .julia-version)" >> $GITHUB_OUTPUT
-      
+      run: |
+        VER="$(tr -d '[:space:]' < .julia-version)"
+        echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
     - name: Set up Julia
       if: ${{ steps.julia-version.outputs.version != '' }}
-      uses: julia-actions/setup-julia@v2
+      uses: julia-actions/setup-julia@v3
       with:
         version: ${{ steps.julia-version.outputs.version }}
-        
+
     - name: Cache Julia packages
-      uses: julia-actions/cache@v2
+      uses: julia-actions/cache@v3
       if: ${{ steps.julia-version.outputs.version != '' }}
-      
+
     - name: Build Julia Project
       if: ${{ steps.julia-version.outputs.version != '' }}
       uses: julia-actions/julia-buildpkg@v1
-      
+
     - name: Cache Quarto .jupyter_cache
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: '**/.jupyter_cache/**'
         key: ${{ runner.os }}-jupyter-cache-${{ github.ref_name }}-${{ github.sha }}
         restore-keys: |
           ${{ runner.os }}-jupyter-cache-${{ github.ref_name }}-
           ${{ runner.os }}-jupyter-cache-
-          
+
     - name: Cache Quarto .cache (Julia)
-      uses: actions/cache@v4
+      if: ${{ steps.julia-version.outputs.version != '' }}
+      uses: actions/cache@v6
       with:
         path: '**/.cache/**'
         key: ${{ runner.os }}-julia-cache-${{ github.ref_name }}-${{ github.sha }}
         restore-keys: |
           ${{ runner.os }}-julia-cache-${{ github.ref_name }}-
           ${{ runner.os }}-julia-cache-
-          
+
     - name: Cache PDF output
       if: ${{ inputs.build-slide-pdfs == 'true' }}
-      uses: actions/cache@v4
+      uses: actions/cache@v6
       with:
         path: ${{ inputs.pdf-cache-dir }}
         key: ${{ runner.os }}-pdf-cache-${{ github.ref_name }}-${{ github.sha }}
         restore-keys: |
           ${{ runner.os }}-pdf-cache-${{ github.ref_name }}-
           ${{ runner.os }}-pdf-cache-
-          
-    - name: Install Quarto tools
+
+    - name: Install TinyTeX
       shell: bash
       run: |
-        quarto install tinytex
-        echo "$HOME/bin" >> $GITHUB_PATH
-        echo "$HOME/.TinyTeX/bin/x86_64-linux" >> $GITHUB_PATH
+        ARCH="$(uname -m)"
+        case "$ARCH" in
+          x86_64) TINYTEX_ARCH="x86_64" ;;
+          aarch64|arm64) TINYTEX_ARCH="arm64" ;;
+          *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
+        esac
+        TINYTEX_BIN="$HOME/.TinyTeX/bin/${TINYTEX_ARCH}-linux"
+        if [ ! -x "${TINYTEX_BIN}/lualatex" ]; then
+          EFFECTIVE_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/rstudio/tinytex-releases/releases/latest || true)"
+          TINYTEX_TAG="${EFFECTIVE_URL##*/}"
+          if [[ "$TINYTEX_TAG" == v* ]]; then
+            echo "Installing TinyTeX ${TINYTEX_TAG} (${TINYTEX_ARCH})..."
+            TMP_ARCHIVE="$(mktemp)"
+            if curl -fsSL "https://github.com/rstudio/tinytex-releases/releases/download/${TINYTEX_TAG}/TinyTeX-1-linux-${TINYTEX_ARCH}-${TINYTEX_TAG}.tar.xz" -o "$TMP_ARCHIVE"; then
+              rm -rf "$HOME/.TinyTeX"
+              tar -xJf "$TMP_ARCHIVE" -C "$HOME"
+              rm -f "$TMP_ARCHIVE"
+              mkdir -p "$HOME/bin"
+              "${TINYTEX_BIN}/tlmgr" option sys_bin "$HOME/bin"
+              "${TINYTEX_BIN}/tlmgr" path add
+            else
+              rm -f "$TMP_ARCHIVE"
+              quarto install tinytex --no-prompt
+            fi
+          else
+            quarto install tinytex --no-prompt
+          fi
+        fi
+        echo "$HOME/bin" >> "$GITHUB_PATH"
+        echo "${TINYTEX_BIN}" >> "$GITHUB_PATH"
 
     - name: Install LaTeX packages
       if: ${{ inputs.latex-packages != '' }}
       shell: bash
+      env:
+        INPUT_LATEX_PACKAGES: ${{ inputs.latex-packages }}
       run: |
+        read -r -a TEX_PKGS <<< "$INPUT_LATEX_PACKAGES"
         tlmgr update --self
-        tlmgr install ${{ inputs.latex-packages }}
+        tlmgr install "${TEX_PKGS[@]}"
 
-    - name: Install Chromium
+    - name: Configure Chromium
       shell: bash
       run: |
-        quarto install tool chromium
-        export QUARTO_CHROMIUM=$(find /home/runner/.local/share/quarto/chromium -type f -name chrome -print -quit)
-        echo "QUARTO_CHROMIUM=$QUARTO_CHROMIUM" >> $GITHUB_ENV
-        
+        for candidate in /usr/bin/google-chrome /usr/bin/chromium /usr/bin/chromium-browser; do
+          if [ -x "$candidate" ]; then
+            echo "Using preinstalled Chromium: $candidate"
+            echo "QUARTO_CHROMIUM=$candidate" >> "$GITHUB_ENV"
+            exit 0
+          fi
+        done
+        quarto install chromium --no-prompt || quarto install tool chromium
+        CHROME_PATH="$(find "$HOME/.local/share/quarto/chromium" -type f -name chrome -print -quit)"
+        if [ -z "$CHROME_PATH" ]; then
+          echo "::error::Failed to locate Chromium binary after quarto install."
+          exit 1
+        fi
+        echo "QUARTO_CHROMIUM=$CHROME_PATH" >> "$GITHUB_ENV"
+
     - name: Render Quarto Project
       shell: bash
+      env:
+        INPUT_QUARTO_PROFILE: ${{ inputs.quarto-profile }}
+        INPUT_QUARTO_ARGS: ${{ inputs.quarto-args }}
       run: |
-        quarto render --profile ${{ inputs.quarto-profile }} ${{ inputs.quarto-args }}
-        
+        ARGS=(render)
+        if [ -n "$INPUT_QUARTO_PROFILE" ]; then
+          ARGS+=(--profile "$INPUT_QUARTO_PROFILE")
+        fi
+        if [ -n "$INPUT_QUARTO_ARGS" ]; then
+          read -r -a EXTRA_ARGS <<< "$INPUT_QUARTO_ARGS"
+          ARGS+=("${EXTRA_ARGS[@]}")
+        fi
+        quarto "${ARGS[@]}"
+
+    - name: Sanitize output directory
+      shell: bash
+      env:
+        INPUT_OUTPUT_DIR: ${{ inputs.output-dir }}
+      run: |
+        if [ ! -d "$INPUT_OUTPUT_DIR" ]; then
+          echo "::error::Output directory '$INPUT_OUTPUT_DIR' does not exist after render."
+          exit 1
+        fi
+        rm -rf "${INPUT_OUTPUT_DIR}/.venv" "${INPUT_OUTPUT_DIR}/.git"
+        find "$INPUT_OUTPUT_DIR" -type f \( -name '.env' -o -name '.env.*' -o -name '.secrets.env' -o -name '*.pem' -o -name '*.key' \) -delete
+
     - name: Strip notebook cell ids
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_OUTPUT_DIR: ${{ inputs.output-dir }}
       run: |
-        python ${{ github.action_path }}/scripts/strip_ipynb_ids.py ${{ inputs.output-dir }}
-        
+        python "${ACTION_PATH}/scripts/strip_ipynb_ids.py" "$INPUT_OUTPUT_DIR"
+
     - name: Generate slide PDFs
       if: ${{ inputs.build-slide-pdfs == 'true' }}
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        QUARTO_PROJECT_OUTPUT_DIR: ${{ inputs.output-dir }}
+        PDF_CACHE_DIR: ${{ inputs.pdf-cache-dir }}
       run: |
         unset VIRTUAL_ENV
-        uv run --project ${{ github.action_path }}/scripts python ${{ github.action_path }}/scripts/slides_to_pdf.py
-        
-    - name: Upload website files as artifact
-      uses: actions/upload-pages-artifact@v3
-      with:
-        path: ${{ inputs.output-dir }}
-        
+        uv run --project "${ACTION_PATH}/scripts" python "${ACTION_PATH}/scripts/slides_to_pdf.py"
+
     - name: Prepare notebooks directory
       if: ${{ inputs.notebooks-artifact == 'true' }}
       shell: bash
+      env:
+        INPUT_OUTPUT_DIR: ${{ inputs.output-dir }}
+        INPUT_NOTEBOOKS_SOURCE_DIR: ${{ inputs.notebooks-source-dir }}
+        INPUT_INCLUDE_UV_LOCK: ${{ inputs.include-uv-lock }}
+        INPUT_INCLUDE_PIP_REQUIREMENTS: ${{ inputs.include-pip-requirements }}
+        INPUT_INCLUDE_JULIA_PROJECT: ${{ inputs.include-julia-project }}
+        INPUT_EXCLUDE_SOLUTION_NOTEBOOKS: ${{ inputs.exclude-solution-notebooks }}
       run: |
+        rm -rf .notebooks
         mkdir -p .notebooks
-        cp -r ${{ inputs.notebooks-source-dir }}/. .notebooks/ || true
-        
-    - name: Copy uv lock files to notebooks
-      if: ${{ inputs.notebooks-artifact == 'true' && inputs.include-uv-lock == 'true' }}
+        if [ -d "$INPUT_NOTEBOOKS_SOURCE_DIR" ]; then
+          cp -r "${INPUT_NOTEBOOKS_SOURCE_DIR}/." .notebooks/
+        fi
+        if [ "$INPUT_INCLUDE_UV_LOCK" = "true" ]; then
+          for f in pyproject.toml uv.lock; do
+            [ -f "$f" ] && cp "$f" .notebooks/
+          done
+        fi
+        if [ "$INPUT_INCLUDE_PIP_REQUIREMENTS" = "true" ]; then
+          uv pip freeze > .notebooks/requirements.txt || true
+        fi
+        if [ "$INPUT_INCLUDE_JULIA_PROJECT" = "true" ]; then
+          for f in Project.toml Manifest.toml; do
+            [ -f "$f" ] && cp "$f" .notebooks/
+          done
+        fi
+        RSYNC_ARGS=(
+          -av
+          --exclude='site_libs'
+          --exclude='.nojekyll'
+          --exclude='.venv'
+          --exclude='.git'
+        )
+        if [ "$INPUT_EXCLUDE_SOLUTION_NOTEBOOKS" = "true" ]; then
+          RSYNC_ARGS+=(--exclude='*_solutions.ipynb')
+        fi
+        RSYNC_ARGS+=(
+          --include='*/'
+          --include='*.ipynb'
+          --include='*.py'
+          --include='*.jl'
+          --include='*.txt'
+          --include='*.lock'
+          --include='*.toml'
+          --exclude='*'
+        )
+        rsync "${RSYNC_ARGS[@]}" "${INPUT_OUTPUT_DIR}/" .notebooks/
+        rm -rf .notebooks/.venv .notebooks/.git
+        find .notebooks -type f \( -name '.env' -o -name '.env.*' -o -name '.secrets.env' -o -name '*.pem' -o -name '*.key' \) -delete
+        if [ "$INPUT_EXCLUDE_SOLUTION_NOTEBOOKS" = "true" ]; then
+          find .notebooks -type f -name '*_solutions.ipynb' -delete
+        fi
+        find .notebooks -depth -type d -empty -delete
+
+    - name: Run built-in source and PDF leak checks
       shell: bash
+      env:
+        ACTION_PATH: ${{ github.action_path }}
+        INPUT_OUTPUT_DIR: ${{ inputs.output-dir }}
+        INPUT_NOTEBOOKS_ARTIFACT: ${{ inputs.notebooks-artifact }}
+        INPUT_CHECK_PDF_LEAKS: ${{ inputs.check-pdf-leaks }}
+        INPUT_PUBLIC_SOLUTIONS: ${{ inputs.public-solutions }}
+        INPUT_MARKER_EXCLUDE_DIRS: ${{ inputs.marker-exclude-dirs }}
+        INPUT_CHECK_QUIZ_MARKERS: ${{ inputs.check-quiz-markers }}
       run: |
-        cp pyproject.toml uv.lock .notebooks/ || true
-        
-    - name: Generate pip requirements for notebooks
-      if: ${{ inputs.notebooks-artifact == 'true' && inputs.include-pip-requirements == 'true' }}
+        failed=0
+        DIRS=("$INPUT_OUTPUT_DIR")
+        if [ "$INPUT_NOTEBOOKS_ARTIFACT" = "true" ] && [ -d .notebooks ]; then
+          DIRS+=(.notebooks)
+        fi
+        for dir in "${DIRS[@]}"; do
+          SRC_MATCHES="$(find "$dir" -type f \( -name '*.qmd' -o -name '*.tex' -o -name '*.bib' \))"
+          if [ -n "$SRC_MATCHES" ]; then
+            echo "::error::Source files detected in '$dir':"
+            echo "$SRC_MATCHES"
+            failed=1
+          fi
+        done
+        if [ "$failed" -eq 1 ]; then
+          exit 1
+        fi
+        if [ "$INPUT_CHECK_PDF_LEAKS" = "true" ]; then
+          HAS_PDF="$(find "$INPUT_OUTPUT_DIR" -type f -name '*.pdf' -print -quit)"
+          if [ -n "$HAS_PDF" ] && ! command -v pdftotext >/dev/null 2>&1; then
+            sudo apt-get update -y
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y poppler-utils
+          fi
+          PDF_ARGS=("$INPUT_OUTPUT_DIR")
+          if [ "$INPUT_PUBLIC_SOLUTIONS" = "true" ]; then
+            PDF_ARGS+=(--public-solutions)
+          fi
+          if [ -n "$INPUT_MARKER_EXCLUDE_DIRS" ]; then
+            read -r -a EXCL_DIRS <<< "$INPUT_MARKER_EXCLUDE_DIRS"
+            for d in "${EXCL_DIRS[@]}"; do
+              PDF_ARGS+=(--exclude-dir "$d")
+            done
+          fi
+          if [ "$INPUT_CHECK_QUIZ_MARKERS" = "true" ]; then
+            PDF_ARGS+=(--check-quiz-markers)
+          fi
+          python3 "${ACTION_PATH}/scripts/check_pdf_leaks.py" "${PDF_ARGS[@]}"
+        fi
+
+    - name: Run caller leak check
+      if: ${{ inputs.leak-check != '' }}
       shell: bash
+      env:
+        INPUT_LEAK_CHECK: ${{ inputs.leak-check }}
       run: |
-        uv pip freeze > .notebooks/requirements.txt || true
-        
-    - name: Copy Julia project files to notebooks
-      if: ${{ inputs.notebooks-artifact == 'true' && inputs.include-julia-project == 'true' }}
-      shell: bash
-      run: |
-        cp Project.toml Manifest.toml .notebooks/ || true
-        
-    - name: Copy notebooks and scripts from output
-      if: ${{ inputs.notebooks-artifact == 'true' }}
-      shell: bash
-      run: |
-        rsync -av --exclude='site_libs' --exclude='.nojekyll' --include='*/' --include='*.ipynb' --include='*.py' --include='*.jl' --include='*.txt' --include='*.lock' --include='*.toml' --exclude='*' "${{ inputs.output-dir }}/" .notebooks/
-        rm -rf .notebooks/.venv || true
-        find .notebooks -depth -type d -empty -delete || true
-        
+        bash -euo pipefail -c "$INPUT_LEAK_CHECK"
+
+    - name: Upload website files as artifact
+      if: ${{ inputs.pages-artifact == 'true' || (inputs.pages-artifact == 'auto' && github.event_name != 'pull_request') }}
+      uses: actions/upload-pages-artifact@v5
+      with:
+        path: ${{ inputs.output-dir }}
+
     - name: Upload notebooks as artifact
-      if: ${{ inputs.notebooks-artifact == 'true' }}
-      uses: actions/upload-artifact@v4
+      if: ${{ inputs.notebooks-artifact == 'true' && (inputs.upload-notebooks-on-pr == 'true' || github.event_name != 'pull_request') }}
+      uses: actions/upload-artifact@v7
       with:
         name: ${{ inputs.artifact-name }}
         path: .notebooks
