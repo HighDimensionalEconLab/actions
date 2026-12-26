@@ -30,11 +30,11 @@ inputs:
     required: false
     default: 'exam* midterm* final*'
   marker-exclude-dirs:
-    description: 'Space-separated directory names excluded from SOLUTION/quiz marker scans (e.g. slides)'
+    description: 'Space-separated directory prefixes excluded from SOLUTION/quiz marker scans (e.g. slides)'
     required: false
     default: ''
   check-quiz-markers:
-    description: 'Fail if quiz answer markers ([correct], → True, → False) appear in non-excluded PDF/HTML'
+    description: 'Fail if quiz answer markers ([correct], → True/False, data-answer=) appear in non-excluded PDF/HTML/search.json'
     required: false
     default: 'false'
   alias:
@@ -60,22 +60,17 @@ outputs:
 runs:
   using: "composite"
   steps:
-    - name: Stage, leak-check, and deploy preview to Netlify
-      id: deploy
+    - name: Stage and leak-check preview directory
+      id: stage
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
         INPUT_DIR: ${{ inputs.dir }}
-        INPUT_NETLIFY_AUTH_TOKEN: ${{ inputs.netlify-auth-token }}
-        INPUT_NETLIFY_SITE_ID: ${{ inputs.netlify-site-id }}
         INPUT_PUBLIC_SOLUTIONS: ${{ inputs.public-solutions }}
         INPUT_INCLUDE_IPYNB: ${{ inputs.include-ipynb }}
         INPUT_PRIVATE_GLOBS: ${{ inputs.private-globs }}
         INPUT_MARKER_EXCLUDE_DIRS: ${{ inputs.marker-exclude-dirs }}
         INPUT_CHECK_QUIZ_MARKERS: ${{ inputs.check-quiz-markers }}
-        INPUT_ALIAS: ${{ inputs.alias }}
-        PR_NUMBER: ${{ github.event.pull_request.number }}
-        SHORT_SHA: ${{ github.sha }}
       run: |
         if [ ! -d "$INPUT_DIR" ]; then
           echo "::error::Input directory '$INPUT_DIR' does not exist."
@@ -83,8 +78,7 @@ runs:
         fi
 
         STAGE_DIR="$(mktemp -d)"
-        JSON_TMP="$(mktemp)"
-        trap 'rm -rf "$STAGE_DIR" "$JSON_TMP"' EXIT
+        echo "stage-dir=${STAGE_DIR}" >> "$GITHUB_OUTPUT"
 
         RSYNC_ARGS=(
           -a
@@ -92,6 +86,8 @@ runs:
           --exclude='*.qmd'
           --exclude='*.tex'
           --exclude='*.bib'
+          --exclude='*.pem'
+          --exclude='*.key'
         )
         if [ "$INPUT_INCLUDE_IPYNB" != "true" ]; then
           RSYNC_ARGS+=(--exclude='*.ipynb')
@@ -101,7 +97,7 @@ runs:
         fi
         PRIV_GLOBS=()
         if [ -n "$INPUT_PRIVATE_GLOBS" ]; then
-          read -r -a PRIV_GLOBS <<< "$INPUT_PRIVATE_GLOBS"
+          read -r -a PRIV_GLOBS <<< "$(printf '%s' "$INPUT_PRIVATE_GLOBS" | tr '\n' ' ')"
           for glob in "${PRIV_GLOBS[@]}"; do
             RSYNC_ARGS+=("--exclude=${glob}")
           done
@@ -112,7 +108,7 @@ runs:
 
         EXCL_DIRS=()
         if [ -n "$INPUT_MARKER_EXCLUDE_DIRS" ]; then
-          read -r -a EXCL_DIRS <<< "$INPUT_MARKER_EXCLUDE_DIRS"
+          read -r -a EXCL_DIRS <<< "$(printf '%s' "$INPUT_MARKER_EXCLUDE_DIRS" | tr '\n' ' ')"
         fi
 
         # Run assessment extension leak check if present in the calling repository
@@ -131,25 +127,36 @@ runs:
           bash _extensions/assessment/check_deploy_leaks.sh "${ASSESS_ARGS[@]}"
         fi
 
-        # Run PDF (and optional HTML quiz-marker) leak check on staged output
-        HAS_PDF="$(find "$STAGE_DIR" -type f -name '*.pdf' -print -quit)"
+        # Run PDF, HTML, and search.json leak checks on staged output
+        HAS_PDF="$(find "$STAGE_DIR" -type f -iname '*.pdf' -print -quit)"
         if [ -n "$HAS_PDF" ] && ! command -v pdftotext >/dev/null 2>&1; then
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y poppler-utils
         fi
-        PDF_ARGS=("$STAGE_DIR")
+        CHECK_ARGS=("$STAGE_DIR" --scan-html)
         if [ "$INPUT_PUBLIC_SOLUTIONS" = "true" ]; then
-          PDF_ARGS+=(--public-solutions)
+          CHECK_ARGS+=(--public-solutions)
         fi
         for d in "${EXCL_DIRS[@]}"; do
-          PDF_ARGS+=(--exclude-dir "$d")
+          CHECK_ARGS+=(--exclude-dir "$d")
         done
         if [ "$INPUT_CHECK_QUIZ_MARKERS" = "true" ]; then
-          PDF_ARGS+=(--check-quiz-markers)
+          CHECK_ARGS+=(--check-quiz-markers)
         fi
-        python3 "${ACTION_PATH}/../quarto-build/scripts/check_pdf_leaks.py" "${PDF_ARGS[@]}"
+        python3 "${ACTION_PATH}/../quarto-build/scripts/check_pdf_leaks.py" "${CHECK_ARGS[@]}"
 
-        if [ -z "$INPUT_NETLIFY_AUTH_TOKEN" ] || [ -z "$INPUT_NETLIFY_SITE_ID" ]; then
+    - name: Deploy staged preview to Netlify
+      id: deploy
+      shell: bash
+      env:
+        STAGE_DIR: ${{ steps.stage.outputs.stage-dir }}
+        NETLIFY_AUTH_TOKEN: ${{ inputs.netlify-auth-token }}
+        NETLIFY_SITE_ID: ${{ inputs.netlify-site-id }}
+        INPUT_ALIAS: ${{ inputs.alias }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      run: |
+        if [ -z "$NETLIFY_AUTH_TOKEN" ] || [ -z "$NETLIFY_SITE_ID" ]; then
           echo "::notice::Skipping Netlify PR preview: configure NETLIFY_AUTH_TOKEN and NETLIFY_SITE_ID secrets to enable live previews."
           echo "deployed=false" >> "$GITHUB_OUTPUT"
           exit 0
@@ -160,36 +167,60 @@ runs:
           if [ -n "$PR_NUMBER" ]; then
             ALIAS="pr-${PR_NUMBER}"
           else
-            ALIAS="preview-${SHORT_SHA:0:7}"
+            ALIAS="preview-${COMMIT_SHA:0:7}"
           fi
         fi
-        ALIAS="$(printf '%s' "$ALIAS" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//' | cut -c1-63)"
+        ALIAS="$(printf '%s' "$ALIAS" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//' | cut -c1-63 | sed -E 's/-+$//')"
+        if [ -z "$ALIAS" ]; then
+          ALIAS="preview-${COMMIT_SHA:0:7}"
+        fi
         if [ -n "$PR_NUMBER" ]; then
-          MSG="PR #${PR_NUMBER} (${SHORT_SHA:0:7})"
+          MSG="PR #${PR_NUMBER} (${COMMIT_SHA:0:7})"
         else
-          MSG="Preview (${SHORT_SHA:0:7})"
+          MSG="Preview (${COMMIT_SHA:0:7})"
         fi
 
-        # Pass NETLIFY_AUTH_TOKEN via env only (never as --auth CLI arg or to earlier scripts)
-        NETLIFY_AUTH_TOKEN="$INPUT_NETLIFY_AUTH_TOKEN" \
-          npx --yes netlify-cli@27 deploy \
-            --no-build \
-            --dir="$STAGE_DIR" \
-            --site="$INPUT_NETLIFY_SITE_ID" \
-            --alias="$ALIAS" \
-            --message="$MSG" \
-            --json > "$JSON_TMP"
+        JSON_TMP="$(mktemp)"
+        trap 'rm -f "$JSON_TMP"' EXIT
+        npx --yes netlify-cli@27 deploy \
+          --no-build \
+          --dir="$STAGE_DIR" \
+          --site="$NETLIFY_SITE_ID" \
+          --alias="$ALIAS" \
+          --message="$MSG" \
+          --json > "$JSON_TMP"
 
-        PREVIEW_URL="$(jq -er '.deploy_url' "$JSON_TMP")"
-        LOGS_URL="$(jq -er '.logs' "$JSON_TMP")"
-        echo "deployed=true" >> "$GITHUB_OUTPUT"
-        echo "preview-url=${PREVIEW_URL}" >> "$GITHUB_OUTPUT"
-        echo "logs-url=${LOGS_URL}" >> "$GITHUB_OUTPUT"
+        if ! PREVIEW_URL="$(jq -er '.deploy_url' "$JSON_TMP" 2>/dev/null)"; then
+          echo "::error::Failed to parse deploy_url from netlify-cli JSON output:"
+          cat "$JSON_TMP" >&2
+          exit 1
+        fi
+        LOGS_URL="$(jq -r '.logs // ""' "$JSON_TMP" 2>/dev/null || true)"
+
+        {
+          echo "deployed=true"
+          echo "preview-url<<__NETLIFY_EOF__"
+          echo "$PREVIEW_URL"
+          echo "__NETLIFY_EOF__"
+          echo "logs-url<<__NETLIFY_EOF__"
+          echo "$LOGS_URL"
+          echo "__NETLIFY_EOF__"
+        } >> "$GITHUB_OUTPUT"
+
         {
           echo "### Netlify PR Preview"
           echo "- **Preview (HTML + PDFs):** ${PREVIEW_URL}"
-          echo "- **Deploy logs:** ${LOGS_URL}"
+          if [ -n "$LOGS_URL" ]; then
+            echo "- **Deploy logs:** ${LOGS_URL}"
+          fi
         } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Clean up staged preview directory
+      if: ${{ always() && steps.stage.outputs.stage-dir != '' }}
+      shell: bash
+      env:
+        STAGE_DIR: ${{ steps.stage.outputs.stage-dir }}
+      run: rm -rf "$STAGE_DIR"
 
     - name: Comment Netlify preview URL on PR
       if: ${{ inputs.post-comment == 'true' && steps.deploy.outputs.deployed == 'true' && github.event_name == 'pull_request' }}
@@ -197,24 +228,30 @@ runs:
       env:
         PREVIEW_URL: ${{ steps.deploy.outputs.preview-url }}
         LOGS_URL: ${{ steps.deploy.outputs.logs-url }}
+        COMMIT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
       with:
         script: |
           const marker = '<!-- netlify-pr-preview -->';
           const previewUrl = process.env.PREVIEW_URL;
           const logsUrl = process.env.LOGS_URL;
-          const sha = context.payload.pull_request.head.sha.slice(0, 7);
+          const sha = (process.env.COMMIT_SHA || '').slice(0, 7);
+          const metaLine = logsUrl
+            ? `- **Commit:** \`${sha}\` | [Netlify Deploy Logs](${logsUrl})`
+            : `- **Commit:** \`${sha}\``;
           const body = [
             marker,
             '### Netlify Deploy Preview Ready',
             `- **HTML & PDF Preview:** ${previewUrl}`,
-            `- **Commit:** \`${sha}\` | [Netlify Deploy Logs](${logsUrl})`
+            metaLine,
           ].join('\n');
           const comments = await github.paginate(github.rest.issues.listComments, {
             owner: context.repo.owner,
             repo: context.repo.repo,
             issue_number: context.issue.number,
           });
-          const existing = comments.find(c => c.body && c.body.includes(marker));
+          const existing = comments.find(
+            c => c.user && c.user.login === 'github-actions[bot]' && c.body && c.body.includes(marker)
+          );
           if (existing) {
             await github.rest.issues.updateComment({
               owner: context.repo.owner,

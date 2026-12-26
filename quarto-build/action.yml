@@ -46,7 +46,7 @@ inputs:
     required: false
     default: 'false'
   exclude-solution-notebooks:
-    description: 'Exclude and remove *_solutions.ipynb from .notebooks before leak checks and upload'
+    description: 'Exclude and remove *_solutions.* and *_solutions_files from .notebooks before leak checks and upload'
     required: false
     default: 'true'
   include-uv-lock:
@@ -69,20 +69,24 @@ inputs:
     description: 'Space-separated list of LaTeX packages to install via tlmgr after TinyTeX setup'
     required: false
     default: 'pgfplots standalone environ trimspaces dvisvgm tikz-qtree luatex85 pdftexcmds'
+  openai-api-key:
+    description: 'Optional OPENAI_API_KEY scoped strictly to the quarto render step'
+    required: false
+    default: ''
   check-pdf-leaks:
-    description: 'Run check_pdf_leaks.py on output-dir before uploading artifacts'
+    description: 'Run check_pdf_leaks.py on output-dir (and .notebooks) before uploading artifacts'
     required: false
     default: 'true'
   public-solutions:
-    description: 'Allow *_solutions.* files in output-dir during built-in PDF/quiz leak checks'
+    description: 'Allow *_solutions.* files in output-dir during built-in PDF/HTML/quiz leak checks'
     required: false
     default: 'false'
   marker-exclude-dirs:
-    description: 'Space-separated directory names excluded from built-in marker scans (e.g. slides)'
+    description: 'Space-separated directory prefixes excluded from built-in marker scans (e.g. slides)'
     required: false
     default: ''
   check-quiz-markers:
-    description: 'Fail if quiz answer markers ([correct], → True, → False) appear in non-excluded PDF/HTML'
+    description: 'Fail if quiz answer markers ([correct], → True/False, data-answer=) appear in non-excluded PDF/HTML/search.json'
     required: false
     default: 'false'
   leak-check:
@@ -99,9 +103,11 @@ runs:
       env:
         INPUT_APT_PACKAGES: ${{ inputs.apt-packages }}
       run: |
-        read -r -a APT_PKGS <<< "$INPUT_APT_PACKAGES"
-        sudo apt-get update -y
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "${APT_PKGS[@]}"
+        read -r -a APT_PKGS <<< "$(printf '%s' "$INPUT_APT_PACKAGES" | tr '\n' ' ')"
+        if [ "${#APT_PKGS[@]}" -gt 0 ]; then
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -- "${APT_PKGS[@]}"
+        fi
 
     - name: Set up uv
       uses: astral-sh/setup-uv@v10.4.2
@@ -237,9 +243,11 @@ runs:
       env:
         INPUT_LATEX_PACKAGES: ${{ inputs.latex-packages }}
       run: |
-        read -r -a TEX_PKGS <<< "$INPUT_LATEX_PACKAGES"
-        tlmgr update --self
-        tlmgr install "${TEX_PKGS[@]}"
+        read -r -a TEX_PKGS <<< "$(printf '%s' "$INPUT_LATEX_PACKAGES" | tr '\n' ' ')"
+        if [ "${#TEX_PKGS[@]}" -gt 0 ]; then
+          tlmgr update --self
+          tlmgr install -- "${TEX_PKGS[@]}"
+        fi
 
     - name: Configure Chromium
       shell: bash
@@ -264,14 +272,19 @@ runs:
       env:
         INPUT_QUARTO_PROFILE: ${{ inputs.quarto-profile }}
         INPUT_QUARTO_ARGS: ${{ inputs.quarto-args }}
+        OPENAI_API_KEY: ${{ inputs.openai-api-key }}
       run: |
+        if [ -z "$OPENAI_API_KEY" ]; then
+          unset OPENAI_API_KEY
+        fi
         ARGS=(render)
         if [ -n "$INPUT_QUARTO_PROFILE" ]; then
           ARGS+=(--profile "$INPUT_QUARTO_PROFILE")
         fi
         if [ -n "$INPUT_QUARTO_ARGS" ]; then
-          read -r -a EXTRA_ARGS <<< "$INPUT_QUARTO_ARGS"
-          ARGS+=("${EXTRA_ARGS[@]}")
+          while IFS= read -r -d '' arg; do
+            ARGS+=("$arg")
+          done < <(python3 -c 'import os, shlex, sys; [sys.stdout.buffer.write(a.encode() + b"\0") for a in shlex.split(os.environ["INPUT_QUARTO_ARGS"])]')
         fi
         quarto "${ARGS[@]}"
 
@@ -284,8 +297,14 @@ runs:
           echo "::error::Output directory '$INPUT_OUTPUT_DIR' does not exist after render."
           exit 1
         fi
-        rm -rf "${INPUT_OUTPUT_DIR}/.venv" "${INPUT_OUTPUT_DIR}/.git"
-        find "$INPUT_OUTPUT_DIR" -type f \( -name '.env' -o -name '.env.*' -o -name '.secrets.env' -o -name '*.pem' -o -name '*.key' \) -delete
+        RESOLVED_OUT="$(realpath "$INPUT_OUTPUT_DIR")"
+        RESOLVED_REPO="$(realpath .)"
+        if [ "$RESOLVED_OUT" = "/" ] || [ "$RESOLVED_OUT" = "$RESOLVED_REPO" ]; then
+          echo "::error::Refusing to sanitize unsafe output-dir '$INPUT_OUTPUT_DIR' (resolved to '$RESOLVED_OUT')."
+          exit 1
+        fi
+        find "$INPUT_OUTPUT_DIR" -depth \( -name '.venv' -o -name '.git' \) -exec rm -rf {} +
+        find "$INPUT_OUTPUT_DIR" \( -type f -o -type l \) \( -name '.env' -o -name '.env.*' -o -name '.secrets.env' -o -name '*.pem' -o -name '*.key' \) -delete
 
     - name: Strip notebook cell ids
       shell: bash
@@ -338,12 +357,12 @@ runs:
         RSYNC_ARGS=(
           -av
           --exclude='site_libs'
-          --exclude='.nojekyll'
           --exclude='.venv'
           --exclude='.git'
+          --exclude='.*'
         )
         if [ "$INPUT_EXCLUDE_SOLUTION_NOTEBOOKS" = "true" ]; then
-          RSYNC_ARGS+=(--exclude='*_solutions.ipynb')
+          RSYNC_ARGS+=(--exclude='*_solutions.*' --exclude='*_solutions_files')
         fi
         RSYNC_ARGS+=(
           --include='*/'
@@ -356,14 +375,14 @@ runs:
           --exclude='*'
         )
         rsync "${RSYNC_ARGS[@]}" "${INPUT_OUTPUT_DIR}/" .notebooks/
-        rm -rf .notebooks/.venv .notebooks/.git
-        find .notebooks -type f \( -name '.env' -o -name '.env.*' -o -name '.secrets.env' -o -name '*.pem' -o -name '*.key' \) -delete
+        find .notebooks -depth \( -name '.venv' -o -name '.git' -o -name '.ipynb_checkpoints' \) -exec rm -rf {} +
+        find .notebooks \( -type f -o -type l \) \( -name '.env' -o -name '.env.*' -o -name '.secrets.env' -o -name '*.pem' -o -name '*.key' -o -name '.DS_Store' \) -delete
         if [ "$INPUT_EXCLUDE_SOLUTION_NOTEBOOKS" = "true" ]; then
-          find .notebooks -type f -name '*_solutions.ipynb' -delete
+          find .notebooks -depth \( -name '*_solutions.*' -o -name '*_solutions_files' \) -exec rm -rf {} +
         fi
         find .notebooks -depth -type d -empty -delete
 
-    - name: Run built-in source and PDF leak checks
+    - name: Run built-in source and PDF/HTML leak checks
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -371,6 +390,7 @@ runs:
         INPUT_NOTEBOOKS_ARTIFACT: ${{ inputs.notebooks-artifact }}
         INPUT_CHECK_PDF_LEAKS: ${{ inputs.check-pdf-leaks }}
         INPUT_PUBLIC_SOLUTIONS: ${{ inputs.public-solutions }}
+        INPUT_EXCLUDE_SOLUTION_NOTEBOOKS: ${{ inputs.exclude-solution-notebooks }}
         INPUT_MARKER_EXCLUDE_DIRS: ${{ inputs.marker-exclude-dirs }}
         INPUT_CHECK_QUIZ_MARKERS: ${{ inputs.check-quiz-markers }}
       run: |
@@ -391,25 +411,33 @@ runs:
           exit 1
         fi
         if [ "$INPUT_CHECK_PDF_LEAKS" = "true" ]; then
-          HAS_PDF="$(find "$INPUT_OUTPUT_DIR" -type f -name '*.pdf' -print -quit)"
+          HAS_PDF="$(find "$INPUT_OUTPUT_DIR" -type f -iname '*.pdf' -print -quit)"
           if [ -n "$HAS_PDF" ] && ! command -v pdftotext >/dev/null 2>&1; then
             sudo apt-get update -y
             sudo DEBIAN_FRONTEND=noninteractive apt-get install -y poppler-utils
           fi
-          PDF_ARGS=("$INPUT_OUTPUT_DIR")
-          if [ "$INPUT_PUBLIC_SOLUTIONS" = "true" ]; then
-            PDF_ARGS+=(--public-solutions)
-          fi
+          COMMON_ARGS=(--scan-html)
           if [ -n "$INPUT_MARKER_EXCLUDE_DIRS" ]; then
-            read -r -a EXCL_DIRS <<< "$INPUT_MARKER_EXCLUDE_DIRS"
+            read -r -a EXCL_DIRS <<< "$(printf '%s' "$INPUT_MARKER_EXCLUDE_DIRS" | tr '\n' ' ')"
             for d in "${EXCL_DIRS[@]}"; do
-              PDF_ARGS+=(--exclude-dir "$d")
+              COMMON_ARGS+=(--exclude-dir "$d")
             done
           fi
           if [ "$INPUT_CHECK_QUIZ_MARKERS" = "true" ]; then
-            PDF_ARGS+=(--check-quiz-markers)
+            COMMON_ARGS+=(--check-quiz-markers)
           fi
-          python3 "${ACTION_PATH}/scripts/check_pdf_leaks.py" "${PDF_ARGS[@]}"
+          OUT_ARGS=("$INPUT_OUTPUT_DIR" "${COMMON_ARGS[@]}")
+          if [ "$INPUT_PUBLIC_SOLUTIONS" = "true" ]; then
+            OUT_ARGS+=(--public-solutions)
+          fi
+          python3 "${ACTION_PATH}/scripts/check_pdf_leaks.py" "${OUT_ARGS[@]}"
+          if [ "$INPUT_NOTEBOOKS_ARTIFACT" = "true" ] && [ -d .notebooks ]; then
+            NB_ARGS=(.notebooks "${COMMON_ARGS[@]}")
+            if [ "$INPUT_EXCLUDE_SOLUTION_NOTEBOOKS" != "true" ] && [ "$INPUT_PUBLIC_SOLUTIONS" = "true" ]; then
+              NB_ARGS+=(--public-solutions)
+            fi
+            python3 "${ACTION_PATH}/scripts/check_pdf_leaks.py" "${NB_ARGS[@]}"
+          fi
         fi
 
     - name: Run caller leak check
