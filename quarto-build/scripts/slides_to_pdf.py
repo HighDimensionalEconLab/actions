@@ -1,7 +1,4 @@
-"""Convert RevealJS HTML slides to PDF using Playwright.
-
-Walks QUARTO_PROJECT_OUTPUT_DIR for RevealJS HTML files, uses source .qmd
-hash-based caching, and generates PDFs via Playwright's bundled Chromium.
+"""Generate PDFs for RevealJS HTML slides with hash-based caching.
 
 Environment variables:
     QUARTO_PROJECT_OUTPUT_DIR  Output directory (default: .lectures_output)
@@ -24,7 +21,7 @@ SLIDE_HEIGHT = 720
 
 # RevealJS print-pdf mode sets display:inline-block on slide children for
 # vertical centering.  Chromium's print engine treats inline-block as an
-# atomic box that cannot be split across page boundaries.  When the 10%
+# atomic box that cannot split across page boundaries.  When the 10%
 # RevealJS margin makes the slide section taller than the PDF page, later
 # slides progressively drift off the page boundary.  An inline-block child
 # that doesn't fit in the remaining page space is pushed out entirely,
@@ -65,9 +62,9 @@ async def convert_slide(page, html_file_path: str, cache_pdf_path: str) -> bool:
         # Wait for MathJax to finish rendering (if present)
         try:
             await page.evaluate("() => MathJax.startup.promise")
-            print(f"    MathJax rendering complete")
+            print("    MathJax rendering complete")
         except Exception:
-            print(f"    No MathJax detected (or already done)")
+            print("    No MathJax detected (or already done)")
 
         # Fix inline-block elements that cause blank pages in print mode
         await page.add_style_tag(content=PRINT_FIX_CSS)
@@ -107,7 +104,7 @@ async def generate_pdfs(output_dir: str, cache_dir: str) -> int:
     # Collect RevealJS HTML files
     slides = []
     for dirpath, _dirnames, filenames in os.walk(output_dir):
-        if "site_libs" in dirpath:
+        if "site_libs" in Path(dirpath).parts:
             continue
         for filename in filenames:
             if filename.endswith(".html"):
@@ -121,7 +118,6 @@ async def generate_pdfs(output_dir: str, cache_dir: str) -> int:
 
     print(f"Found {len(slides)} RevealJS slide(s)")
 
-    # Determine browser args for CI
     browser_args = []
     if os.environ.get("CI"):
         browser_args = ["--no-sandbox", "--disable-gpu", "--disable-setuid-sandbox"]
@@ -136,37 +132,40 @@ async def generate_pdfs(output_dir: str, cache_dir: str) -> int:
         for html_file_path in slides:
             relative_path = os.path.relpath(html_file_path, output_dir)
 
-            # Hash the source .qmd file for caching
+            # Hash the rendered HTML (captures includes, metadata, CSS/JS, and filters).
+            # Include the source .qmd hash too when present.
+            hasher = hashlib.sha256()
+            hasher.update(compute_file_hash(html_file_path).encode("ascii"))
             source_path = os.path.splitext(relative_path)[0] + ".qmd"
-            source_hash = compute_file_hash(source_path)
-            current_hashes[relative_path] = source_hash
+            if os.path.isfile(source_path):
+                hasher.update(b":")
+                hasher.update(compute_file_hash(source_path).encode("ascii"))
+            combined_hash = hasher.hexdigest()
 
-            # Cache filename based on path hash
             path_hash = hashlib.md5(relative_path.encode("utf-8")).hexdigest()
             cache_pdf_name = f"{path_hash}.pdf"
             cache_pdf_path = os.path.join(cache_dir, cache_pdf_name)
 
-            # Output PDF path (alongside HTML)
             pdf_file_name = os.path.splitext(os.path.basename(html_file_path))[0] + ".pdf"
             pdf_file_path = os.path.join(os.path.dirname(html_file_path), pdf_file_name)
 
             if (
-                previous_hashes.get(relative_path) == source_hash
+                previous_hashes.get(relative_path) == combined_hash
                 and os.path.exists(cache_pdf_path)
             ):
                 print(f"Using cached PDF for {html_file_path}")
+                current_hashes[relative_path] = combined_hash
             else:
                 success = await convert_slide(page, html_file_path, cache_pdf_path)
                 if not success:
                     failures += 1
                     continue
+                current_hashes[relative_path] = combined_hash
 
-            # Copy the PDF from cache to the output directory
             shutil.copy2(cache_pdf_path, pdf_file_path)
 
         await browser.close()
 
-    # Write updated hashes
     with open(hash_file, "w") as f:
         json.dump(current_hashes, f)
 
@@ -177,8 +176,6 @@ async def generate_pdfs(output_dir: str, cache_dir: str) -> int:
 if __name__ == "__main__":
     output_dir = os.environ.get("QUARTO_PROJECT_OUTPUT_DIR", ".lectures_output")
     cache_dir = os.environ.get("PDF_CACHE_DIR", ".pdf_cache")
-    print(
-        f"Generating PDFs for RevealJS slides in {output_dir}. Cache: {cache_dir}"
-    )
+    print(f"Generating PDFs for RevealJS slides in {output_dir}. Cache: {cache_dir}")
     failures = asyncio.run(generate_pdfs(output_dir, cache_dir))
     sys.exit(1 if failures else 0)

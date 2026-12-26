@@ -1,0 +1,76 @@
+name: Release Tag and Major Alias
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'VERSION'
+      - '.github/workflows/release.yml'
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Tag release and update floating major tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --tags --force origin
+
+          if [[ "$EVENT_NAME" == "release" && -n "$RELEASE_TAG" ]]; then
+            VERSION="$RELEASE_TAG"
+          else
+            VERSION="$(tr -d '[:space:]' < VERSION)"
+          fi
+
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Invalid VERSION '$VERSION' (expected vX.Y.Z)"
+            exit 1
+          fi
+          MAJOR="${VERSION%%.*}"
+
+          if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null 2>&1; then
+            echo "Tag $VERSION already exists on origin."
+            if [[ "$EVENT_NAME" == "release" ]]; then
+              TARGET_SHA="$(git rev-list -n 1 "$VERSION")"
+              git tag -f "$MAJOR" "$TARGET_SHA"
+              git push origin "refs/tags/$MAJOR" --force
+              echo "Updated floating major tag $MAJOR -> $TARGET_SHA"
+            fi
+            exit 0
+          fi
+
+          git tag -a "$VERSION" -m "Release $VERSION"
+          git push origin "refs/tags/$VERSION"
+
+          git tag -f "$MAJOR" HEAD
+          git push origin "refs/tags/$MAJOR" --force
+
+          if ! gh release view "$VERSION" >/dev/null 2>&1; then
+            NOTES_ARGS=(--generate-notes)
+            if [[ -f RELEASE_NOTES.md ]]; then
+              NOTES_ARGS=(--notes-file RELEASE_NOTES.md)
+            fi
+            gh release create "$VERSION" \
+              --target "$(git rev-parse HEAD)" \
+              --title "$VERSION" \
+              "${NOTES_ARGS[@]}" \
+              --latest
+          fi
