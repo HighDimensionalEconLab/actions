@@ -4,7 +4,7 @@ A composite GitHub Action for building Quarto projects with Python (`uv`), optio
 
 ## Features
 
-- **Node 24 runtime**: Uses `setup-uv@v10`, `actions/cache@v6`, `upload-pages-artifact@v5`, `upload-artifact@v7`, `setup-julia@v3`, and `julia-actions/cache@v3`
+- **Node 24 runtime**: Uses `setup-uv@v10.4.2`, `actions/cache@v6`, `upload-pages-artifact@v5`, `upload-artifact@v7`, `setup-julia@v3`, and `julia-actions/cache@v3`
 - **Fast, resilient setup**: Installs TinyTeX via GitHub release redirect (avoids API `403` rate limits) and reuses preinstalled runner Chromium
 - **Pre-upload leak protection**: Sanitizes `output-dir` and `.notebooks`, strips `*_solutions.ipynb` by default, checks source files and PDF/quiz markers via `check_pdf_leaks.py`, and runs an optional caller `leak-check` hook *before* uploading any artifact
 - **PR-aware artifacts**: Skips `github-pages` and `notebooks` artifact uploads on `pull_request` events by default while still running all builds and leak checks
