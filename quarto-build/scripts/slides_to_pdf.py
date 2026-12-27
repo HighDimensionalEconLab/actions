@@ -87,6 +87,32 @@ async def convert_slide(page, html_file_path: str, cache_pdf_path: str) -> bool:
         return False
 
 
+def compute_slide_hash(html_file_path: str, relative_path: str) -> str:
+    """Hash rendered HTML, optional source .qmd, and companion <stem>_files assets."""
+    hasher = hashlib.sha256()
+    hasher.update(compute_file_hash(html_file_path).encode("ascii"))
+
+    source_path = os.path.splitext(relative_path)[0] + ".qmd"
+    if os.path.isfile(source_path):
+        hasher.update(b":qmd:")
+        hasher.update(compute_file_hash(source_path).encode("ascii"))
+
+    files_dir = os.path.splitext(html_file_path)[0] + "_files"
+    if os.path.isdir(files_dir):
+        for root, dirs, files in os.walk(files_dir):
+            dirs.sort()
+            for filename in sorted(files):
+                asset_path = os.path.join(root, filename)
+                if os.path.isfile(asset_path):
+                    rel_asset = os.path.relpath(asset_path, files_dir)
+                    hasher.update(b":asset:")
+                    hasher.update(rel_asset.encode("utf-8"))
+                    hasher.update(b"=")
+                    hasher.update(compute_file_hash(asset_path).encode("ascii"))
+
+    return hasher.hexdigest()
+
+
 async def generate_pdfs(output_dir: str, cache_dir: str) -> int:
     """Walk output_dir for RevealJS HTML files, convert to PDF with caching.
 
@@ -101,12 +127,13 @@ async def generate_pdfs(output_dir: str, cache_dir: str) -> int:
     else:
         previous_hashes = {}
 
-    # Collect RevealJS HTML files
+    # Collect RevealJS HTML files in deterministic order
     slides = []
-    for dirpath, _dirnames, filenames in os.walk(output_dir):
+    for dirpath, dirnames, filenames in os.walk(output_dir):
+        dirnames.sort()
         if "site_libs" in Path(dirpath).parts:
             continue
-        for filename in filenames:
+        for filename in sorted(filenames):
             if filename.endswith(".html"):
                 html_file_path = os.path.join(dirpath, filename)
                 if is_revealjs_file(html_file_path):
@@ -118,53 +145,80 @@ async def generate_pdfs(output_dir: str, cache_dir: str) -> int:
 
     print(f"Found {len(slides)} RevealJS slide(s)")
 
-    browser_args = []
-    if os.environ.get("CI"):
-        browser_args = ["--no-sandbox", "--disable-gpu", "--disable-setuid-sandbox"]
-
     current_hashes = {}
+    slides_to_convert = []
+
+    for html_file_path in slides:
+        relative_path = os.path.relpath(html_file_path, output_dir)
+        combined_hash = compute_slide_hash(html_file_path, relative_path)
+
+        path_hash = hashlib.md5(relative_path.encode("utf-8")).hexdigest()
+        cache_pdf_path = os.path.join(cache_dir, f"{path_hash}.pdf")
+
+        pdf_file_name = os.path.splitext(os.path.basename(html_file_path))[0] + ".pdf"
+        pdf_file_path = os.path.join(os.path.dirname(html_file_path), pdf_file_name)
+
+        if (
+            previous_hashes.get(relative_path) == combined_hash
+            and os.path.exists(cache_pdf_path)
+        ):
+            print(f"Using cached PDF for {html_file_path}")
+            current_hashes[relative_path] = combined_hash
+            shutil.copy2(cache_pdf_path, pdf_file_path)
+        else:
+            slides_to_convert.append(
+                (html_file_path, relative_path, combined_hash, cache_pdf_path, pdf_file_path)
+            )
+
     failures = 0
+    if slides_to_convert:
+        browser_args = []
+        if os.environ.get("CI"):
+            browser_args = ["--no-sandbox", "--disable-gpu", "--disable-setuid-sandbox"]
 
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, args=browser_args)
-        page = await browser.new_page()
+        chromium_env = os.environ.get("QUARTO_CHROMIUM", "").strip()
+        executable_path = (
+            chromium_env
+            if chromium_env and os.path.isfile(chromium_env) and os.access(chromium_env, os.X_OK)
+            else None
+        )
 
-        for html_file_path in slides:
-            relative_path = os.path.relpath(html_file_path, output_dir)
+        async with async_playwright() as p:
+            browser = None
+            if executable_path:
+                try:
+                    print(f"Launching preinstalled Chromium: {executable_path}")
+                    browser = await p.chromium.launch(
+                        executable_path=executable_path,
+                        headless=True,
+                        args=browser_args,
+                    )
+                except Exception as exc:
+                    print(
+                        f"Warning: failed to launch QUARTO_CHROMIUM ({executable_path}): {exc}; "
+                        "falling back to Playwright Chromium",
+                        file=sys.stderr,
+                    )
+            if browser is None:
+                browser = await p.chromium.launch(headless=True, args=browser_args)
 
-            # Hash the rendered HTML (captures includes, metadata, CSS/JS, and filters).
-            # Include the source .qmd hash too when present.
-            hasher = hashlib.sha256()
-            hasher.update(compute_file_hash(html_file_path).encode("ascii"))
-            source_path = os.path.splitext(relative_path)[0] + ".qmd"
-            if os.path.isfile(source_path):
-                hasher.update(b":")
-                hasher.update(compute_file_hash(source_path).encode("ascii"))
-            combined_hash = hasher.hexdigest()
+            page = await browser.new_page()
 
-            path_hash = hashlib.md5(relative_path.encode("utf-8")).hexdigest()
-            cache_pdf_name = f"{path_hash}.pdf"
-            cache_pdf_path = os.path.join(cache_dir, cache_pdf_name)
-
-            pdf_file_name = os.path.splitext(os.path.basename(html_file_path))[0] + ".pdf"
-            pdf_file_path = os.path.join(os.path.dirname(html_file_path), pdf_file_name)
-
-            if (
-                previous_hashes.get(relative_path) == combined_hash
-                and os.path.exists(cache_pdf_path)
-            ):
-                print(f"Using cached PDF for {html_file_path}")
-                current_hashes[relative_path] = combined_hash
-            else:
+            for (
+                html_file_path,
+                relative_path,
+                combined_hash,
+                cache_pdf_path,
+                pdf_file_path,
+            ) in slides_to_convert:
                 success = await convert_slide(page, html_file_path, cache_pdf_path)
                 if not success:
                     failures += 1
                     continue
                 current_hashes[relative_path] = combined_hash
+                shutil.copy2(cache_pdf_path, pdf_file_path)
 
-            shutil.copy2(cache_pdf_path, pdf_file_path)
-
-        await browser.close()
+            await browser.close()
 
     with open(hash_file, "w") as f:
         json.dump(current_hashes, f)

@@ -9,12 +9,12 @@ A composite GitHub Action that stages a trimmed, leak-verified copy of rendered 
 ```yaml
 - name: Deploy PR Preview to Netlify
   if: github.event_name == 'pull_request'
-  uses: HighDimensionalEconLab/actions/netlify-preview@v1.5.0
+  uses: HighDimensionalEconLab/actions/netlify-preview@v1
   with:
     dir: '.lectures_output'
     netlify-auth-token: ${{ secrets.NETLIFY_AUTH_TOKEN }}
     netlify-site-id: ${{ secrets.NETLIFY_SITE_ID }}
-    private-globs: 'exam* midterm* final*'
+    private-globs: 'exams exam.* exam_* exam-* exam[0-9]* midterm* final_exam* final-* final.* finals*'
     public-solutions: 'false'
     marker-exclude-dirs: ''
     check-quiz-markers: 'false'
@@ -29,7 +29,7 @@ A composite GitHub Action that stages a trimmed, leak-verified copy of rendered 
 | `netlify-site-id` | Netlify project/site ID (skips deploy gracefully if empty) | `''` |
 | `public-solutions` | Allow `*_solutions.*` files in preview output | `false` |
 | `include-ipynb` | Include `*.ipynb` files in preview output | `false` |
-| `private-globs` | Space-separated filename globs excluded from staging and blocked by leak checks | `exam* midterm* final*` |
+| `private-globs` | Space-separated filename globs excluded from staging and blocked by leak checks | `exams exam.* exam_* exam-* exam[0-9]* midterm* final_exam* final-* final.* finals*` |
 | `marker-exclude-dirs` | Space-separated directory names excluded from `SOLUTION`/quiz marker scans | `''` |
 | `check-quiz-markers` | Fail if `[correct]`, `→ True`, or `→ False` appear in non-excluded PDF/HTML | `false` |
 | `alias` | Netlify deploy alias (defaults to `pr-<number>` on PRs) | `''` |

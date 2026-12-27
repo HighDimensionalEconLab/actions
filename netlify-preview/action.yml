@@ -28,7 +28,7 @@ inputs:
   private-globs:
     description: 'Space-separated filename globs excluded from staging and blocked by leak checks'
     required: false
-    default: 'exam* midterm* final*'
+    default: 'exams exam.* exam_* exam-* exam[0-9]* midterm* final_exam* final-* final.* finals*'
   marker-exclude-dirs:
     description: 'Space-separated directory prefixes excluded from SOLUTION/quiz marker scans (e.g. slides)'
     required: false

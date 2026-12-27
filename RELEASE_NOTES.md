@@ -1,5 +1,16 @@
 # Release Notes
 
+## v1.6.0
+
+- **Quarto execution freezer caching (`use-freezer: 'true'`)**: Passes `--use-freezer` by default and caches `_freeze` / `.quarto/_freeze` across runs so untouched Julia and Python documents thaw directly without re-executing kernels. Cache keys hash Quarto/Julia versions, active profile, lockfiles (`uv.lock`, `Manifest.toml`), `_quarto*.yml`, `_metadata.yml`, `_extensions/**`, `_*` included partials, and side-input helper/data files (`*.py`, `*.jl`, `*.csv`, `*.json`, `*.parquet`, `*.bib`, `*.tex`, `*.lua`, etc.) so shared dependency edits invalidate cleanly.
+- **Persistent Julia `QuartoNotebookRunner` environment**: Pre-instantiates Quarto's `julia-engine` server environment inside `~/.julia/scratchspaces/quarto-notebook-runner-<quarto>-<julia>` (persisted by `julia-actions/cache@v3`) and exports `QUARTO_JULIA_PROJECT`, avoiding ~100s of tmpfs resolution and precompilation on every Julia build; removes the unused `**/.cache/**` cache step.
+- **TinyTeX & LaTeX package caching (`cache-tinytex: 'true'`)**: Caches `~/.TinyTeX` keyed on runner architecture and `latex-packages`, skipping TinyTeX downloads and CTAN `tlmgr` calls on cache hits with automatic self-healing if binaries are missing.
+- **Playwright / Chromium deduplication & RevealJS PDF asset hashing**:
+  - Reuses preinstalled runner Chrome (`/usr/bin/google-chrome` via `QUARTO_CHROMIUM`) in `slides_to_pdf.py`, skipping the ~300 MB Playwright Chromium download whenever system Chrome is present (and caching `~/.cache/ms-playwright` otherwise).
+  - Hashes companion `<stem>_files/` figures/assets alongside rendered HTML and `.qmd` sources so figure changes reliably invalidate `.pdf_cache`, and skips launching headless Chrome altogether when all slide PDFs hit cache.
+- **Built-in HuggingFace caching & disk cleanup (`cache-huggingface: 'auto'`, `free-disk-space: 'auto'`)**: Automatically caches `~/.cache/huggingface` when HuggingFace/Transformers dependencies are present and frees unused runner toolchains (~25 GB) when PyTorch / NVIDIA CUDA wheels are detected.
+- **Safer default `private-globs` in `netlify-preview`**: Refined default `private-globs` from `exam* midterm* final*` to `exams exam.* exam_* exam-* exam[0-9]* midterm* final_exam* final-* final.* finals*` so public `examples/` directories and `final_practice_problems` pages are preserved while all exam directories and files remain excluded and leak-checked.
+
 ## v1.5.0
 
 - **Node 24 modernization**: Upgraded `astral-sh/setup-uv` (`v10.4.2`), `actions/cache` (`v6`), `actions/upload-pages-artifact` (`v5`), `actions/upload-artifact` (`v7`), `julia-actions/setup-julia` (`v3`), and `julia-actions/cache` (`v3`).
