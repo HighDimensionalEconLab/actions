@@ -28,7 +28,7 @@ inputs:
   private-globs:
     description: 'Space-separated filename globs excluded from staging and blocked by leak checks'
     required: false
-    default: 'exam* midterm* final*'
+    default: 'exams exam.* exam_* exam-* exam[0-9]* midterm* *_midterm* final_exam* *_final_exam* final_[0-9]* *_final_[0-9]* final-* final.* finals* *question_bank* *test_bank*'
   marker-exclude-dirs:
     description: 'Space-separated directory prefixes excluded from SOLUTION/quiz marker scans (e.g. slides)'
     required: false
@@ -106,6 +106,100 @@ runs:
         rsync "${RSYNC_ARGS[@]}" "${INPUT_DIR}/" "${STAGE_DIR}/"
         find "$STAGE_DIR" -depth -type d -empty -delete
 
+        # Prune search.json, listings.json, and sitemap.xml so excluded private or solution pages never remain indexed
+        STAGE_DIR_ENV="$STAGE_DIR" python3 - <<'PY'
+        import fnmatch
+        import json
+        import os
+        import pathlib
+        import re
+        from urllib.parse import urlparse
+
+        stage = pathlib.Path(os.environ["STAGE_DIR_ENV"])
+        public_solutions = os.environ.get("INPUT_PUBLIC_SOLUTIONS") == "true"
+        priv_globs = [g.lower() for g in os.environ.get("INPUT_PRIVATE_GLOBS", "").split() if g]
+
+        def should_prune_rel(raw_ref: str) -> bool:
+            if not raw_ref or raw_ref.startswith(("http://", "https://", "mailto:")):
+                return False
+            clean = raw_ref.lstrip("/").split("#", 1)[0].split("?", 1)[0]
+            if not clean:
+                return False
+            rel = pathlib.PurePosixPath(clean)
+            for part in rel.parts:
+                lp = part.lower()
+                if not public_solutions and (
+                    fnmatch.fnmatch(lp, "*_solutions.*") or fnmatch.fnmatch(lp, "*_solutions_files")
+                ):
+                    return True
+                if any(fnmatch.fnmatch(lp, g) for g in priv_globs):
+                    return True
+            if clean.endswith((".html", ".pdf", ".ipynb")) and not (stage / clean).is_file():
+                return True
+            return False
+
+        search_json = stage / "search.json"
+        if search_json.is_file():
+            try:
+                data = json.loads(search_json.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    filtered = [
+                        e
+                        for e in data
+                        if not (
+                            isinstance(e, dict)
+                            and should_prune_rel(str(e.get("href") or e.get("objectID") or ""))
+                        )
+                    ]
+                    if len(filtered) != len(data):
+                        search_json.write_text(json.dumps(filtered, indent=2), encoding="utf-8")
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        listings_json = stage / "listings.json"
+        if listings_json.is_file():
+            try:
+                ldata = json.loads(listings_json.read_text(encoding="utf-8"))
+                if isinstance(ldata, list):
+                    changed = False
+                    new_ldata = []
+                    for block in ldata:
+                        if not isinstance(block, dict):
+                            new_ldata.append(block)
+                            continue
+                        if should_prune_rel(str(block.get("listing") or "")):
+                            changed = True
+                            continue
+                        items = block.get("items")
+                        if isinstance(items, list):
+                            kept = [it for it in items if not should_prune_rel(str(it))]
+                            if len(kept) != len(items):
+                                block = dict(block, items=kept)
+                                changed = True
+                        new_ldata.append(block)
+                    if changed:
+                        listings_json.write_text(json.dumps(new_ldata, indent=2), encoding="utf-8")
+            except (OSError, json.JSONDecodeError):
+                pass
+
+        sitemap_xml = stage / "sitemap.xml"
+        if sitemap_xml.is_file():
+            try:
+                xml_text = sitemap_xml.read_text(encoding="utf-8")
+                def keep_url(match: re.Match[str]) -> str:
+                    loc_m = re.search(r"<loc>([^<]+)</loc>", match.group(0))
+                    if not loc_m:
+                        return match.group(0)
+                    parsed = urlparse(loc_m.group(1).strip())
+                    path = parsed.path.lstrip("/")
+                    return "" if should_prune_rel(path) else match.group(0)
+                new_xml = re.sub(r"<url>\s*.*?\s*</url>", keep_url, xml_text, flags=re.DOTALL)
+                if new_xml != xml_text:
+                    sitemap_xml.write_text(new_xml, encoding="utf-8")
+            except OSError:
+                pass
+        PY
+
         EXCL_DIRS=()
         if [ -n "$INPUT_MARKER_EXCLUDE_DIRS" ]; then
           read -r -a EXCL_DIRS <<< "$(printf '%s' "$INPUT_MARKER_EXCLUDE_DIRS" | tr '\n' ' ')"
@@ -137,6 +231,9 @@ runs:
         if [ "$INPUT_PUBLIC_SOLUTIONS" = "true" ]; then
           CHECK_ARGS+=(--public-solutions)
         fi
+        for glob in "${PRIV_GLOBS[@]}"; do
+          CHECK_ARGS+=(--private-glob "$glob")
+        done
         for d in "${EXCL_DIRS[@]}"; do
           CHECK_ARGS+=(--exclude-dir "$d")
         done
@@ -182,16 +279,20 @@ runs:
 
         JSON_TMP="$(mktemp)"
         trap 'rm -f "$JSON_TMP"' EXIT
-        npx --yes netlify-cli@27 deploy \
+        if ! npx --yes netlify-cli@27 deploy \
           --no-build \
           --dir="$STAGE_DIR" \
           --site="$NETLIFY_SITE_ID" \
           --alias="$ALIAS" \
           --message="$MSG" \
-          --json > "$JSON_TMP"
+          --json > "$JSON_TMP"; then
+          echo "::error::netlify-cli deploy failed:"
+          cat "$JSON_TMP" >&2
+          exit 1
+        fi
 
-        if ! PREVIEW_URL="$(jq -er '.deploy_url' "$JSON_TMP" 2>/dev/null)"; then
-          echo "::error::Failed to parse deploy_url from netlify-cli JSON output:"
+        if ! PREVIEW_URL="$(jq -er '.deploy_url' "$JSON_TMP" 2>/dev/null)" || [[ "$PREVIEW_URL" != https://* ]]; then
+          echo "::error::Failed to parse valid https deploy_url from netlify-cli JSON output:"
           cat "$JSON_TMP" >&2
           exit 1
         fi

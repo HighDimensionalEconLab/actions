@@ -11,6 +11,10 @@ on:
     types: [published, edited]
   workflow_dispatch:
 
+concurrency:
+  group: release-tags
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
@@ -27,16 +31,28 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_ENV: ${{ github.ref }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
+          RELEASE_PRERELEASE: ${{ github.event.release.prerelease }}
+          RELEASE_DRAFT: ${{ github.event.release.draft }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git fetch --tags --force origin
+          git fetch origin main
 
-          if [[ "$EVENT_NAME" == "release" && -n "$RELEASE_TAG" ]]; then
+          if [[ "$EVENT_NAME" == "release" ]]; then
+            if [[ "$RELEASE_PRERELEASE" == "true" || "$RELEASE_DRAFT" == "true" ]]; then
+              echo "Skipping floating tag update for draft/prerelease."
+              exit 0
+            fi
             VERSION="$RELEASE_TAG"
           else
+            if ! git merge-base --is-ancestor HEAD origin/main; then
+              echo "::error::Refusing to tag commit outside origin/main (ref: ${GITHUB_REF_ENV})."
+              exit 1
+            fi
             VERSION="$(tr -d '[:space:]' < VERSION)"
           fi
 
@@ -46,9 +62,22 @@ jobs:
           fi
           MAJOR="${VERSION%%.*}"
 
+          is_highest_for_prefix() {
+            local candidate="$1"
+            local pattern="$2"
+            local highest
+            highest="$(
+              {
+                git tag -l | grep -E "$pattern" || true
+                printf '%s\n' "$candidate"
+              } | sort -V | tail -n 1
+            )"
+            [[ "$highest" == "$candidate" ]]
+          }
+
           if git ls-remote --exit-code --tags origin "refs/tags/$VERSION" >/dev/null 2>&1; then
             echo "Tag $VERSION already exists on origin."
-            if [[ "$EVENT_NAME" == "release" ]]; then
+            if [[ "$EVENT_NAME" == "release" ]] && is_highest_for_prefix "$VERSION" "^${MAJOR}\\.[0-9]+\\.[0-9]+$"; then
               TARGET_SHA="$(git rev-list -n 1 "$VERSION")"
               git tag -f "$MAJOR" "$TARGET_SHA"
               git push origin "refs/tags/$MAJOR" --force
@@ -60,17 +89,23 @@ jobs:
           git tag -a "$VERSION" -m "Release $VERSION"
           git push origin "refs/tags/$VERSION"
 
-          git tag -f "$MAJOR" HEAD
-          git push origin "refs/tags/$MAJOR" --force
+          if is_highest_for_prefix "$VERSION" "^${MAJOR}\\.[0-9]+\\.[0-9]+$"; then
+            git tag -f "$MAJOR" HEAD
+            git push origin "refs/tags/$MAJOR" --force
+          fi
 
           if ! gh release view "$VERSION" >/dev/null 2>&1; then
             NOTES_ARGS=(--generate-notes)
             if [[ -f RELEASE_NOTES.md ]]; then
               NOTES_ARGS=(--notes-file RELEASE_NOTES.md)
             fi
+            LATEST_ARGS=()
+            if is_highest_for_prefix "$VERSION" '^v[0-9]+\.[0-9]+\.[0-9]+$'; then
+              LATEST_ARGS=(--latest)
+            fi
             gh release create "$VERSION" \
               --target "$(git rev-parse HEAD)" \
               --title "$VERSION" \
               "${NOTES_ARGS[@]}" \
-              --latest
+              "${LATEST_ARGS[@]}"
           fi
