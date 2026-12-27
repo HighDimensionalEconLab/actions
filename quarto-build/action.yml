@@ -119,6 +119,7 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         INPUT_QUARTO_PROFILE: ${{ inputs.quarto-profile }}
+        INPUT_QUARTO_ARGS: ${{ inputs.quarto-args }}
         INPUT_LATEX_PACKAGES: ${{ inputs.latex-packages }}
         INPUT_USE_FREEZER: ${{ inputs.use-freezer }}
         INPUT_CACHE_HUGGINGFACE: ${{ inputs.cache-huggingface }}
@@ -130,6 +131,8 @@ runs:
         import pathlib
         import platform
         import re
+        import subprocess
+        import tomllib
 
         def read_stripped(path: str) -> str:
             p = pathlib.Path(path)
@@ -149,6 +152,7 @@ runs:
                     h.update(f.read(65536))
             return h.hexdigest()
 
+        arch = platform.machine()
         quarto_ver = "".join(read_stripped(".quarto-version").split()) or "release"
         julia_ver = "".join(read_stripped(".julia-version").split())
 
@@ -160,11 +164,27 @@ runs:
         else:
             use_freezer = "false"
 
-        dep_texts = "\n".join(
-            read_stripped(name)
-            for name in ("pyproject.toml", "uv.lock", "requirements.txt")
-            if pathlib.Path(name).is_file()
-        )
+        active_dep_specs: list[str] = []
+        pyproject_path = pathlib.Path("pyproject.toml")
+        if pyproject_path.is_file():
+            try:
+                pdata = tomllib.loads(pyproject_path.read_text(encoding="utf-8", errors="ignore"))
+                proj = pdata.get("project", {})
+                if isinstance(proj, dict):
+                    active_dep_specs.extend(str(x) for x in proj.get("dependencies", []))
+                dep_groups = pdata.get("dependency-groups", {})
+                if isinstance(dep_groups, dict):
+                    for grp_items in dep_groups.values():
+                        if isinstance(grp_items, list):
+                            active_dep_specs.extend(str(x) for x in grp_items)
+                uv_tool = pdata.get("tool", {}).get("uv", {})
+                if isinstance(uv_tool, dict):
+                    active_dep_specs.extend(str(x) for x in uv_tool.get("dev-dependencies", []))
+            except Exception:
+                active_dep_specs.append(read_stripped("pyproject.toml"))
+        elif pathlib.Path("requirements.txt").is_file():
+            active_dep_specs.append(read_stripped("requirements.txt"))
+        active_dep_text = "\n".join(active_dep_specs)
 
         free_in = os.environ.get("INPUT_FREE_DISK_SPACE", "auto").strip().lower()
         if free_in == "true":
@@ -172,7 +192,7 @@ runs:
         elif free_in == "auto":
             free_disk = (
                 "true"
-                if re.search(r"(?i)\b(nvidia-[a-z0-9_-]+|torch)\b", dep_texts)
+                if re.search(r"(?i)\b(nvidia-[a-z0-9_-]+|torch|jax\[cuda)\b", active_dep_text)
                 else "false"
             )
         else:
@@ -186,7 +206,7 @@ runs:
                 "true"
                 if re.search(
                     r"(?i)\b(huggingface[-_]hub|transformers|sentence[-_]transformers|datasets)\b",
-                    dep_texts,
+                    active_dep_text,
                 )
                 else "false"
             )
@@ -195,39 +215,41 @@ runs:
 
         latex_pkgs = " ".join(os.environ.get("INPUT_LATEX_PACKAGES", "").split())
         tinytex_key = hashlib.sha256(
-            f"{platform.machine()}:{latex_pkgs}".encode("utf-8")
+            f"{arch}:{latex_pkgs}".encode("utf-8")
         ).hexdigest()[:24]
 
-        pw_pyproject = pathlib.Path(os.environ.get("ACTION_PATH", "")) / "scripts" / "pyproject.toml"
-        playwright_key = (
-            fast_file_digest(pw_pyproject)[:24] if pw_pyproject.is_file() else "default"
-        )
-
-        hf_hasher = hashlib.sha256()
-        for name in ("pyproject.toml", "uv.lock", "requirements.txt"):
-            p = pathlib.Path(name)
-            if p.is_file():
-                hf_hasher.update(f"{name}={fast_file_digest(p)}\n".encode("utf-8"))
-        hf_key = hf_hasher.hexdigest()[:24]
+        pw_hasher = hashlib.sha256()
+        pw_hasher.update(f"arch={arch}\n".encode("utf-8"))
+        scripts_dir = pathlib.Path(os.environ.get("ACTION_PATH", "")) / "scripts"
+        for pw_file in ("pyproject.toml", "uv.lock"):
+            pw_path = scripts_dir / pw_file
+            if pw_path.is_file():
+                pw_hasher.update(f"{pw_file}={fast_file_digest(pw_path)}\n".encode("utf-8"))
+        playwright_key = pw_hasher.hexdigest()[:24]
 
         profile = os.environ.get("INPUT_QUARTO_PROFILE", "").strip()
+        quarto_args = " ".join(os.environ.get("INPUT_QUARTO_ARGS", "").split())
         skip_dirs = {
             ".git",
             ".github",
             ".agents",
+            ".devcontainer",
             ".venv",
             ".quarto",
             "_freeze",
             ".lectures_output",
             ".assessments_output",
+            ".solutions_output",
             ".notebooks",
+            "notebooks_repo",
             ".pdf_cache",
             ".jupyter_cache",
             "__pycache__",
             "node_modules",
         }
         if profile == "lectures":
-            skip_dirs.update({"exams", "quizzes"})
+            skip_dirs.add("exams")
+
         tracked_exact = {
             ".quarto-version",
             ".python-version",
@@ -243,9 +265,15 @@ runs:
             ".jl",
             ".r",
             ".R",
+            ".js",
             ".csv",
             ".tsv",
             ".json",
+            ".jsonl",
+            ".yaml",
+            ".yml",
+            ".gz",
+            ".zip",
             ".parquet",
             ".arrow",
             ".feather",
@@ -260,13 +288,26 @@ runs:
             ".css",
         )
 
-        matched_files = {}
+        hf_ref_re = re.compile(
+            r"(huggingface_hub|transformers|sentence_transformers|datasets|from_pretrained|hf_hub_download|snapshot_download|load_dataset|SentenceTransformer|pipeline\s*\()"
+        )
+        hf_hasher = hashlib.sha256()
+        hf_hasher.update(f"arch={arch}\n".encode("utf-8"))
+        for name in ("pyproject.toml", "uv.lock", "requirements.txt"):
+            p = pathlib.Path(name)
+            if p.is_file():
+                hf_hasher.update(f"{name}={fast_file_digest(p)}\n".encode("utf-8"))
+
+        matched_files: dict[str, str] = {}
+        hf_code_refs: list[str] = []
         root = pathlib.Path(".")
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = sorted(d for d in dirnames if d not in skip_dirs)
             rel_dir = pathlib.Path(dirpath)
             parts = rel_dir.parts
-            in_special_tree = bool(parts) and parts[0] in {"_extensions", "scripts", "data"}
+            in_special_tree = bool(parts) and (
+                parts[0] == "_extensions" or any(part in {"scripts", "data"} for part in parts)
+            )
             for fn in sorted(filenames):
                 if fn.endswith((".pyc", ".pyo")):
                     continue
@@ -285,10 +326,37 @@ runs:
                 if include:
                     matched_files[rel_str] = fast_file_digest(p)
 
+                if cache_hf == "true" and fn.endswith((".qmd", ".py")) and p.stat().st_size <= 2 * 1024 * 1024:
+                    txt = p.read_text(encoding="utf-8", errors="ignore")
+                    for line in txt.splitlines():
+                        if hf_ref_re.search(line):
+                            hf_code_refs.append(f"{rel_str}:{line.strip()}")
+
+        for ref_line in hf_code_refs:
+            hf_hasher.update(f"{ref_line}\n".encode("utf-8"))
+        hf_key = hf_hasher.hexdigest()[:24]
+
+        # Include any git-tracked _freeze files so committed _freeze updates invalidate cache
+        if pathlib.Path("_freeze").is_dir():
+            try:
+                tracked_freeze = subprocess.run(
+                    ["git", "ls-files", "-z", "--", "_freeze"],
+                    capture_output=True,
+                    check=False,
+                ).stdout.split(b"\0")
+                for raw_p in sorted(tracked_freeze):
+                    if raw_p:
+                        fp = pathlib.Path(raw_p.decode("utf-8", errors="ignore"))
+                        if fp.is_file():
+                            matched_files[fp.as_posix()] = fast_file_digest(fp)
+            except OSError:
+                pass
+
         freeze_hasher = hashlib.sha256()
-        profile = os.environ.get("INPUT_QUARTO_PROFILE", "").strip()
         freeze_hasher.update(
-            f"profile={profile}\nquarto={quarto_ver}\njulia={julia_ver}\n".encode("utf-8")
+            f"arch={arch}\nprofile={profile}\nargs={quarto_args}\nquarto={quarto_ver}\njulia={julia_ver}\n".encode(
+                "utf-8"
+            )
         )
         for rel_str in sorted(matched_files):
             freeze_hasher.update(f"{rel_str}={matched_files[rel_str]}\n".encode("utf-8"))
@@ -363,7 +431,7 @@ runs:
       shell: bash
       run: |
         for candidate in /usr/bin/google-chrome /usr/bin/chromium /usr/bin/chromium-browser; do
-          if [ -x "$candidate" ]; then
+          if [ -x "$candidate" ] && "$candidate" --version >/dev/null 2>&1; then
             echo "Using preinstalled Chromium: $candidate"
             echo "QUARTO_CHROMIUM=$candidate" >> "$GITHUB_ENV"
             echo "system_chrome=true" >> "$GITHUB_OUTPUT"
@@ -371,8 +439,8 @@ runs:
           fi
         done
         echo "system_chrome=false" >> "$GITHUB_OUTPUT"
-        quarto install chromium --no-prompt || quarto install tool chromium
-        CHROME_PATH="$(find "$HOME/.local/share/quarto/chromium" -type f -name chrome -print -quit)"
+        quarto install chrome-headless-shell --no-prompt || quarto install chromium --no-prompt || quarto install tool chromium
+        CHROME_PATH="$(find "$HOME/.local/share/quarto" -type f \( -name 'chrome-headless-shell' -o -name 'chrome' \) -print -quit)"
         if [ -z "$CHROME_PATH" ]; then
           echo "::error::Failed to locate Chromium binary after quarto install."
           exit 1
@@ -393,16 +461,11 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         SYSTEM_CHROME: ${{ steps.chromium.outputs.system_chrome }}
-        PLAYWRIGHT_CACHE_HIT: ${{ steps.cache-playwright.outputs.cache-hit }}
       run: |
         unset VIRTUAL_ENV
-        uv sync --project "${ACTION_PATH}/scripts"
+        uv sync --frozen --project "${ACTION_PATH}/scripts" || uv sync --project "${ACTION_PATH}/scripts"
         if [ "$SYSTEM_CHROME" != "true" ]; then
-          if [ "$PLAYWRIGHT_CACHE_HIT" = "true" ]; then
-            uv run --project "${ACTION_PATH}/scripts" playwright install-deps chromium
-          else
-            uv run --project "${ACTION_PATH}/scripts" playwright install --with-deps chromium
-          fi
+          uv run --project "${ACTION_PATH}/scripts" playwright install --with-deps chromium
         fi
 
     - name: Set up Julia
@@ -422,8 +485,6 @@ runs:
     - name: Prepare cached Quarto Julia runner environment
       if: ${{ steps.build-config.outputs.julia_version != '' }}
       shell: bash
-      env:
-        JULIA_VER: ${{ steps.build-config.outputs.julia_version }}
       run: |
         QUARTO_BIN="$(command -v quarto || true)"
         if [ -n "$QUARTO_BIN" ]; then
@@ -431,11 +492,12 @@ runs:
           QUARTO_SHARE="$(cd "$(dirname "$QUARTO_REAL")/../share" 2>/dev/null && pwd || true)"
           JULIA_EXT_DIR="${QUARTO_SHARE}/extension-subtrees/julia-engine/_extensions/julia-engine"
           QUARTO_ACTUAL_VER="$(quarto --version | tr -d '[:space:]')"
+          JULIA_ACTUAL_VER="$(julia --version | awk '{print $NF}')"
           if [ -f "${JULIA_EXT_DIR}/Project.toml" ] && [ -f "${JULIA_EXT_DIR}/ensure_environment.jl" ]; then
-            QNR_ENV="${HOME}/.julia/scratchspaces/quarto-notebook-runner-${QUARTO_ACTUAL_VER}-${JULIA_VER}"
+            QNR_ENV="${HOME}/.julia/scratchspaces/quarto-notebook-runner-${QUARTO_ACTUAL_VER}-${JULIA_ACTUAL_VER}"
             mkdir -p "$QNR_ENV"
             cp "${JULIA_EXT_DIR}/Project.toml" "${QNR_ENV}/Project.toml"
-            julia --startup-file=no --project="${QNR_ENV}" "${JULIA_EXT_DIR}/ensure_environment.jl"
+            JULIA_LOAD_PATH="@:@stdlib" julia --startup-file=no --project="${QNR_ENV}" "${JULIA_EXT_DIR}/ensure_environment.jl"
             echo "QUARTO_JULIA_PROJECT=${QNR_ENV}" >> "$GITHUB_ENV"
           else
             echo "::notice::Quarto julia-engine directory not found at '${JULIA_EXT_DIR}'; using default runtime environment."
@@ -447,21 +509,18 @@ runs:
       uses: actions/cache@v6
       with:
         path: ~/.cache/huggingface
-        key: ${{ runner.os }}-huggingface-v1-${{ steps.build-config.outputs.hf_key }}-${{ github.ref_name }}-${{ github.sha }}
+        key: ${{ runner.os }}-huggingface-v1-${{ steps.build-config.outputs.hf_key }}
         restore-keys: |
-          ${{ runner.os }}-huggingface-v1-${{ steps.build-config.outputs.hf_key }}-${{ github.ref_name }}-
-          ${{ runner.os }}-huggingface-v1-${{ steps.build-config.outputs.hf_key }}-
           ${{ runner.os }}-huggingface-v1-
-          ${{ runner.os }}-huggingface-
 
     - name: Cache Quarto .jupyter_cache
       uses: actions/cache@v6
       with:
         path: '**/.jupyter_cache/**'
-        key: ${{ runner.os }}-jupyter-cache-${{ github.ref_name }}-${{ github.sha }}
+        key: ${{ runner.os }}-jupyter-cache-v1-${{ steps.build-config.outputs.freeze_key }}-${{ github.ref_name }}-${{ github.sha }}
         restore-keys: |
-          ${{ runner.os }}-jupyter-cache-${{ github.ref_name }}-
-          ${{ runner.os }}-jupyter-cache-
+          ${{ runner.os }}-jupyter-cache-v1-${{ steps.build-config.outputs.freeze_key }}-${{ github.ref_name }}-
+          ${{ runner.os }}-jupyter-cache-v1-${{ steps.build-config.outputs.freeze_key }}-
 
     - name: Cache Quarto freezer
       if: ${{ steps.build-config.outputs.use_freezer == 'true' }}
@@ -499,11 +558,20 @@ runs:
       run: |
         ARCH="$(uname -m)"
         case "$ARCH" in
-          x86_64) TINYTEX_ARCH="x86_64" ;;
-          aarch64|arm64) TINYTEX_ARCH="arm64" ;;
-          *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
+          x86_64)
+            TINYTEX_ASSET_ARCH="x86_64"
+            TINYTEX_BIN_ARCH="x86_64"
+            ;;
+          aarch64|arm64)
+            TINYTEX_ASSET_ARCH="arm64"
+            TINYTEX_BIN_ARCH="aarch64"
+            ;;
+          *)
+            echo "Unsupported architecture: $ARCH" >&2
+            exit 1
+            ;;
         esac
-        TINYTEX_BIN="$HOME/.TinyTeX/bin/${TINYTEX_ARCH}-linux"
+        TINYTEX_BIN="$HOME/.TinyTeX/bin/${TINYTEX_BIN_ARCH}-linux"
         if [ -x "${TINYTEX_BIN}/lualatex" ]; then
           echo "Using cached TinyTeX at ${TINYTEX_BIN}"
           mkdir -p "$HOME/bin"
@@ -515,9 +583,9 @@ runs:
           EFFECTIVE_URL="$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/rstudio/tinytex-releases/releases/latest || true)"
           TINYTEX_TAG="${EFFECTIVE_URL##*/}"
           if [[ "$TINYTEX_TAG" == v* ]]; then
-            echo "Installing TinyTeX ${TINYTEX_TAG} (${TINYTEX_ARCH})..."
+            echo "Installing TinyTeX ${TINYTEX_TAG} (${TINYTEX_ASSET_ARCH})..."
             TMP_ARCHIVE="$(mktemp)"
-            if curl -fsSL "https://github.com/rstudio/tinytex-releases/releases/download/${TINYTEX_TAG}/TinyTeX-1-linux-${TINYTEX_ARCH}-${TINYTEX_TAG}.tar.xz" -o "$TMP_ARCHIVE"; then
+            if curl -fsSL "https://github.com/rstudio/tinytex-releases/releases/download/${TINYTEX_TAG}/TinyTeX-1-linux-${TINYTEX_ASSET_ARCH}-${TINYTEX_TAG}.tar.xz" -o "$TMP_ARCHIVE"; then
               rm -rf "$HOME/.TinyTeX"
               tar -xJf "$TMP_ARCHIVE" -C "$HOME"
               rm -f "$TMP_ARCHIVE"
@@ -564,15 +632,67 @@ runs:
         fi
         HAS_FREEZER_ARG=0
         if [ -n "$INPUT_QUARTO_ARGS" ]; then
-          while IFS= read -r -d '' arg; do
+          mapfile -d '' EXTRA_ARGS < <(
+            python3 -c 'import os, shlex, sys; [sys.stdout.buffer.write(a.encode("utf-8") + b"\0") for a in shlex.split(os.environ["INPUT_QUARTO_ARGS"])]'
+          )
+          wait "$!"
+          for arg in "${EXTRA_ARGS[@]}"; do
             if [ "$arg" = "--use-freezer" ] || [ "$arg" = "--no-use-freezer" ]; then
               HAS_FREEZER_ARG=1
             fi
             ARGS+=("$arg")
-          done < <(python3 -c 'import os, shlex, sys; [sys.stdout.buffer.write(a.encode() + b"\0") for a in shlex.split(os.environ["INPUT_QUARTO_ARGS"])]')
+          done
         fi
         if [ "$USE_FREEZER" = "true" ] && [ "$HAS_FREEZER_ARG" -eq 0 ]; then
           ARGS+=(--use-freezer)
+        fi
+        if [ "$USE_FREEZER" = "true" ]; then
+          if [ -n "$(git ls-files -- _freeze 2>/dev/null || true)" ]; then
+            git checkout -- _freeze
+          fi
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import pathlib
+          import shutil
+
+          freeze_root = pathlib.Path(".quarto/_freeze")
+          if freeze_root.is_dir():
+              for exec_dir in list(freeze_root.rglob("execute-results")):
+                  if not exec_dir.is_dir():
+                      continue
+                  doc_dir = exec_dir.parent
+                  rel_stem = doc_dir.relative_to(freeze_root)
+                  if rel_stem.parts and rel_stem.parts[0] == "site_libs":
+                      continue
+                  src_file = None
+                  for ext in (".qmd", ".Rmd", ".rmd", ".ipynb"):
+                      cand = pathlib.Path(f"{rel_stem.as_posix()}{ext}")
+                      if cand.is_file():
+                          src_file = cand
+                          break
+                  if src_file is None:
+                      shutil.rmtree(doc_dir, ignore_errors=True)
+                      continue
+                  norm_bytes = (
+                      src_file.read_text(encoding="utf-8", errors="surrogateescape")
+                      .replace("\r\n", "\n")
+                      .encode("utf-8", errors="surrogateescape")
+                  )
+                  expected_md5 = hashlib.md5(norm_bytes).hexdigest()
+                  stale = False
+                  for jf in exec_dir.glob("*.json"):
+                      try:
+                          jdata = json.loads(jf.read_text(encoding="utf-8"))
+                          if jdata.get("hash") != expected_md5:
+                              stale = True
+                              break
+                      except (OSError, json.JSONDecodeError):
+                          stale = True
+                          break
+                  if stale:
+                      shutil.rmtree(doc_dir, ignore_errors=True)
+          PY
         fi
         quarto "${ARGS[@]}"
 
@@ -587,6 +707,12 @@ runs:
         fi
         RESOLVED_OUT="$(realpath "$INPUT_OUTPUT_DIR")"
         RESOLVED_REPO="$(realpath .)"
+        case "${RESOLVED_REPO}/" in
+          "${RESOLVED_OUT}/"*|"${RESOLVED_OUT}")
+            echo "::error::Refusing to sanitize unsafe output-dir '$INPUT_OUTPUT_DIR' (resolved to '$RESOLVED_OUT')."
+            exit 1
+            ;;
+        esac
         if [ "$RESOLVED_OUT" = "/" ] || [ "$RESOLVED_OUT" = "$RESOLVED_REPO" ]; then
           echo "::error::Refusing to sanitize unsafe output-dir '$INPUT_OUTPUT_DIR' (resolved to '$RESOLVED_OUT')."
           exit 1
@@ -663,10 +789,10 @@ runs:
           --exclude='*'
         )
         rsync "${RSYNC_ARGS[@]}" "${INPUT_OUTPUT_DIR}/" .notebooks/
-        find .notebooks -depth \( -name '.venv' -o -name '.git' -o -name '.ipynb_checkpoints' \) -exec rm -rf {} +
+        find .notebooks -depth \( -name '.venv' -o -name '.git' -o -name '.quarto' -o -name '_freeze' -o -name '.jupyter_cache' -o -name '.pdf_cache' -o -name '.ipynb_checkpoints' \) -exec rm -rf {} +
         find .notebooks \( -type f -o -type l \) \( -name '.env' -o -name '.env.*' -o -name '.secrets.env' -o -name '*.pem' -o -name '*.key' -o -name '.DS_Store' \) -delete
         if [ "$INPUT_EXCLUDE_SOLUTION_NOTEBOOKS" = "true" ]; then
-          find .notebooks -depth \( -name '*_solutions.*' -o -name '*_solutions_files' \) -exec rm -rf {} +
+          find .notebooks -depth \( -iname '*_solutions.*' -o -iname '*_solutions_files' \) -exec rm -rf {} +
         fi
         find .notebooks -depth -type d -empty -delete
 

@@ -3,6 +3,7 @@
 Environment variables:
     QUARTO_PROJECT_OUTPUT_DIR  Output directory (default: .lectures_output)
     PDF_CACHE_DIR              Cache directory (default: .pdf_cache)
+    QUARTO_CHROMIUM            Optional system Chrome/Chromium executable path
     CI                         If set, adds --no-sandbox etc. to browser args
 """
 
@@ -10,14 +11,22 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
+import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 from playwright.async_api import async_playwright
 
 SLIDE_WIDTH = 1280
 SLIDE_HEIGHT = 720
+
+LOCAL_ASSET_ATTR_RE = re.compile(
+    r"""(?:src|data-src|href|data-background-image)\s*=\s*["']([^"']+)["']""",
+    re.IGNORECASE,
+)
 
 # RevealJS print-pdf mode sets display:inline-block on slide children for
 # vertical centering.  Chromium's print engine treats inline-block as an
@@ -87,8 +96,8 @@ async def convert_slide(page, html_file_path: str, cache_pdf_path: str) -> bool:
         return False
 
 
-def compute_slide_hash(html_file_path: str, relative_path: str) -> str:
-    """Hash rendered HTML, optional source .qmd, and companion <stem>_files assets."""
+def compute_slide_hash(html_file_path: str, relative_path: str, output_dir: str) -> str:
+    """Hash rendered HTML, optional source .qmd, <stem>_files/**, and referenced local assets."""
     hasher = hashlib.sha256()
     hasher.update(compute_file_hash(html_file_path).encode("ascii"))
 
@@ -98,17 +107,61 @@ def compute_slide_hash(html_file_path: str, relative_path: str) -> str:
         hasher.update(compute_file_hash(source_path).encode("ascii"))
 
     files_dir = os.path.splitext(html_file_path)[0] + "_files"
+    seen_assets: set[str] = set()
     if os.path.isdir(files_dir):
         for root, dirs, files in os.walk(files_dir):
             dirs.sort()
             for filename in sorted(files):
                 asset_path = os.path.join(root, filename)
                 if os.path.isfile(asset_path):
+                    abs_asset = os.path.realpath(asset_path)
+                    seen_assets.add(abs_asset)
                     rel_asset = os.path.relpath(asset_path, files_dir)
                     hasher.update(b":asset:")
                     hasher.update(rel_asset.encode("utf-8"))
                     hasher.update(b"=")
                     hasher.update(compute_file_hash(asset_path).encode("ascii"))
+
+    # Also hash local static assets referenced by the slide HTML outside site_libs/ and <stem>_files/
+    abs_output_root = os.path.realpath(output_dir)
+    html_dir = os.path.dirname(os.path.abspath(html_file_path))
+    try:
+        html_text = Path(html_file_path).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        html_text = ""
+
+    referenced_local: list[tuple[str, str]] = []
+    for raw_ref in sorted(set(LOCAL_ASSET_ATTR_RE.findall(html_text))):
+        ref = unquote(raw_ref.split("#", 1)[0].split("?", 1)[0]).strip()
+        if (
+            not ref
+            or ref.startswith(("http://", "https://", "//", "data:", "mailto:", "javascript:"))
+            or "site_libs/" in ref
+            or ref.endswith(".html")
+        ):
+            continue
+        candidate = (
+            os.path.join(abs_output_root, ref.lstrip("/"))
+            if ref.startswith("/")
+            else os.path.join(html_dir, ref)
+        )
+        real_candidate = os.path.realpath(candidate)
+        if (
+            real_candidate not in seen_assets
+            and os.path.isfile(real_candidate)
+            and (
+                real_candidate == abs_output_root
+                or real_candidate.startswith(abs_output_root + os.sep)
+            )
+        ):
+            seen_assets.add(real_candidate)
+            referenced_local.append((os.path.relpath(real_candidate, abs_output_root), real_candidate))
+
+    for rel_ref, real_candidate in sorted(referenced_local):
+        hasher.update(b":ref:")
+        hasher.update(rel_ref.encode("utf-8"))
+        hasher.update(b"=")
+        hasher.update(compute_file_hash(real_candidate).encode("ascii"))
 
     return hasher.hexdigest()
 
@@ -146,14 +199,17 @@ async def generate_pdfs(output_dir: str, cache_dir: str) -> int:
     print(f"Found {len(slides)} RevealJS slide(s)")
 
     current_hashes = {}
+    active_cache_pdfs: set[str] = set()
     slides_to_convert = []
 
     for html_file_path in slides:
         relative_path = os.path.relpath(html_file_path, output_dir)
-        combined_hash = compute_slide_hash(html_file_path, relative_path)
+        combined_hash = compute_slide_hash(html_file_path, relative_path, output_dir)
 
         path_hash = hashlib.md5(relative_path.encode("utf-8")).hexdigest()
-        cache_pdf_path = os.path.join(cache_dir, f"{path_hash}.pdf")
+        cache_pdf_name = f"{path_hash}.pdf"
+        active_cache_pdfs.add(cache_pdf_name)
+        cache_pdf_path = os.path.join(cache_dir, cache_pdf_name)
 
         pdf_file_name = os.path.splitext(os.path.basename(html_file_path))[0] + ".pdf"
         pdf_file_path = os.path.join(os.path.dirname(html_file_path), pdf_file_name)
@@ -200,6 +256,11 @@ async def generate_pdfs(output_dir: str, cache_dir: str) -> int:
                         file=sys.stderr,
                     )
             if browser is None:
+                if not os.path.isfile(p.chromium.executable_path):
+                    subprocess.run(
+                        [sys.executable, "-m", "playwright", "install", "chromium"],
+                        check=True,
+                    )
                 browser = await p.chromium.launch(headless=True, args=browser_args)
 
             page = await browser.new_page()
@@ -222,6 +283,14 @@ async def generate_pdfs(output_dir: str, cache_dir: str) -> int:
 
     with open(hash_file, "w") as f:
         json.dump(current_hashes, f)
+
+    if failures == 0:
+        for entry in os.listdir(cache_dir):
+            if entry.endswith(".pdf") and entry not in active_cache_pdfs:
+                try:
+                    os.unlink(os.path.join(cache_dir, entry))
+                except OSError:
+                    pass
 
     print(f"\nFinished: {len(slides) - failures}/{len(slides)} succeeded")
     return failures
