@@ -1,5 +1,9 @@
 # Release Notes
 
+## v1.6.1
+
+- Extract inline Python helper blocks (`build_config.py`, `prune_stale_freeze.py`, `prune_staged_indexes.py`) into `quarto-build/scripts/` to fix a bash heredoc delimiter indentation error inside `Render Quarto Project` when `use-freezer` is enabled.
+
 ## v1.6.0
 
 - **Quarto execution freezer & `.jupyter_cache` caching (`use-freezer: 'true'`)**:
